@@ -2568,8 +2568,156 @@ def api_pattern_analyze():
         return jsonify({"error": f"分析失敗：{type(e).__name__}: {e}"}), 500
 
 
-# 全域新聞全文快取：{news_id_or_url: [paragraphs]}，供新聞詳情秒級讀取（響應 0ms，杜絕網路逾時）
+# 全域新聞全文快取：{news_id_or_url: [paragraphs]}，僅存放完整內文段落（響應 0ms，杜絕網路逾時）
 CNYES_ARTICLE_CACHE = {}
+# 備用摘要快取：{news_id_or_url: [summary]}，僅於即時爬取完全失敗時作為優雅降級使用，絕不覆蓋全文快取
+CNYES_SUMMARY_FALLBACK = {}
+
+_NEWS_BOILERPLATE_KWS = [
+    "LINE ID", "Youtube", "YouTube", "按讚訂閱", "https://lin", "lin.ee",
+    "本公司所推薦", "未經授權", "翻印必究", "著作權", "莊佳螢分析師",
+    "免費領取", "加入LINE", "加入官方LINE", "點我下載", "不定期送",
+    "下載APP", "版權所有", "隱私權政策", "股市爆料同學會", "立即追蹤"
+]
+
+
+def _cache_article_paragraphs(keys, paragraphs):
+    """將完整文章段落寫入記憶體快取，並限制上限以防長時間運行記憶體膨脹"""
+    if not paragraphs:
+        return
+    if len(CNYES_ARTICLE_CACHE) > 800:
+        # FIFO 清除最舊的一半快取
+        for old_k in list(CNYES_ARTICLE_CACHE.keys())[:400]:
+            CNYES_ARTICLE_CACHE.pop(old_k, None)
+    for k in keys:
+        if k and k != "#":
+            CNYES_ARTICLE_CACHE[str(k)] = paragraphs
+
+
+def _clean_paragraph_text(text: str) -> str:
+    import re
+    if not text:
+        return ""
+    return re.sub(r'\s+', ' ', text).strip()
+
+
+def _extract_paragraphs_from_html_fragment(raw_html: str, min_len: int = 15) -> list:
+    """
+    從鉅亨網 JSON API 回傳的 HTML 片段中完整抽取段落（支援 <p>、<pre>、<h2>/<h3>、<li>、<blockquote> 與純文字換行）
+    """
+    import html as html_lib
+    from bs4 import BeautifulSoup
+
+    if not raw_html:
+        return []
+
+    unescaped = html_lib.unescape(raw_html)
+    soup = BeautifulSoup(unescaped, "html.parser")
+    for unwanted in soup.find_all(["script", "style", "iframe", "form", "figure"]):
+        unwanted.decompose()
+
+    paragraphs = []
+
+    def _add(t: str):
+        cleaned = _clean_paragraph_text(t)
+        if len(cleaned) < min_len:
+            return
+        if any(kw in cleaned for kw in _NEWS_BOILERPLATE_KWS):
+            return
+        if cleaned not in paragraphs:
+            paragraphs.append(cleaned)
+
+    for tag in soup.find_all(["p", "h2", "h3", "h4", "li", "pre", "blockquote"]):
+        if tag.name == "pre":
+            for line in tag.get_text().splitlines():
+                _add(line)
+        else:
+            _add(tag.get_text())
+
+    if not paragraphs:
+        for div in soup.find_all("div"):
+            if not div.find(["p", "div"]):
+                _add(div.get_text())
+
+    if not paragraphs:
+        for line in soup.get_text("\n").splitlines():
+            _add(line)
+
+    return paragraphs
+
+
+def _fetch_url_html_robust(url: str, timeout: int = 5):
+    """
+    現代抗封鎖網頁抓取器：
+    1. 優先使用 curl_cffi (Chrome TLS 指紋模擬)，徹底解決 OpenResty/Cloudflare TLS 重協商逾時與防爬蟲阻擋
+    2. 備援使用 urllib (啟用 OP_LEGACY_SERVER_CONNECT)
+    3. 最終備援使用 requests
+    回傳 bytes 內容或 None
+    """
+    # 策略 1: curl_cffi Chrome 指紋模擬（含重試）
+    try:
+        from curl_cffi import requests as cffi_requests
+        for attempt in range(2):
+            try:
+                r = cffi_requests.get(
+                    url,
+                    impersonate="chrome",
+                    timeout=timeout,
+                    headers={
+                        "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+                        "Referer": "https://news.cnyes.com/" if "cnyes.com" in url else "https://www.google.com/",
+                    }
+                )
+                if r.status_code == 200 and r.content and len(r.content) > 500:
+                    return r.content
+            except Exception as e:
+                print(f"[_fetch_url_html_robust] curl_cffi 第 {attempt+1} 次抓取 {url} 失敗: {e}")
+    except ImportError:
+        pass
+
+    # 策略 2: urllib 搭配 OP_LEGACY_SERVER_CONNECT（專解舊式伺服器 TLS 重協商）
+    try:
+        import ssl
+        import urllib.request
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "zh-TW,zh;q=0.9",
+                "Connection": "close"
+            }
+        )
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            content = resp.read()
+            if content and len(content) > 500:
+                return content
+    except Exception as e:
+        print(f"[_fetch_url_html_robust] urllib 備援抓取 {url} 失敗: {e}")
+
+    # 策略 3: 標準 requests 備援
+    try:
+        import requests
+        r = requests.get(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+                "Connection": "close"
+            },
+            timeout=timeout
+        )
+        if r.status_code == 200 and r.content:
+            return r.content
+    except Exception as e:
+        print(f"[_fetch_url_html_robust] requests 備援抓取 {url} 失敗: {e}")
+
+    return None
 
 
 def fetch_cnyes_stock_news(code: str, name: str = None, limit: int = 10) -> list:
@@ -2619,14 +2767,16 @@ def fetch_cnyes_stock_news(code: str, name: str = None, limit: int = 10) -> list
                 if isinstance(c_src, dict):
                     cover_img = c_src.get("m", {}).get("src") or c_src.get("s", {}).get("src") or ""
 
-                # 新聞摘要
+                # 新聞摘要（僅存於備用摘要池，絕不寫入全文快取，確保點擊後會抓真實全文）
                 summary = it.get("summary") or it.get("content") or ""
                 summary = re.sub(r'<[^>]+>', '', html.unescape(summary))[:160].strip()
 
-                # 如果快取已命中完整全文段落，直接關聯；若無則將摘要備用段落加入快取
-                item_paras = CNYES_ARTICLE_CACHE.get(str(nid), [])
-                if not item_paras and summary and len(summary) > 20:
-                    CNYES_ARTICLE_CACHE.setdefault(str(nid), [summary])
+                item_paras = CNYES_ARTICLE_CACHE.get(str(nid), []) if nid else []
+                if summary and len(summary) > 20 and nid:
+                    if len(CNYES_SUMMARY_FALLBACK) > 800:
+                        for old_k in list(CNYES_SUMMARY_FALLBACK.keys())[:400]:
+                            CNYES_SUMMARY_FALLBACK.pop(old_k, None)
+                    CNYES_SUMMARY_FALLBACK[str(nid)] = [summary]
 
                 items.append({
                     'code': clean_code,
@@ -2883,20 +3033,19 @@ def api_search_news():
 
 def fetch_cnyes_market_news() -> list:
     """
-    【現代逆向 JSON API】並行請求鉅亨網 (Anue Cnyes) 頭條與台股即時 API
-    直接獲取純 JSON 格式的即時新聞、高解析度封面縮圖、完整文章段落與摘要 (響應 < 0.2s)
+    【現代逆向 JSON API】並行請求鉅亨網 (Anue Cnyes) 台股、頭條與美股即時 API
+    直接獲取純 JSON 格式的即時新聞、高解析度封面縮圖、完整文章段落與摘要 (響應 < 0.3s)
     """
     import requests
     import re
     import html
     import time
-    from bs4 import BeautifulSoup
-    from datetime import datetime
     import concurrent.futures
 
     endpoints = [
         {"url": "https://api.cnyes.com/media/api/v1/newslist/category/tw_stock?limit=40", "source": "鉅亨網"},
-        {"url": "https://api.cnyes.com/media/api/v1/newslist/category/headline?limit=40", "source": "鉅亨頭條"}
+        {"url": "https://api.cnyes.com/media/api/v1/newslist/category/headline?limit=40", "source": "鉅亨頭條"},
+        {"url": "https://api.cnyes.com/media/api/v1/newslist/category/us_stock?limit=20", "source": "鉅亨美股"},
     ]
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -2927,28 +3076,20 @@ def fetch_cnyes_market_news() -> list:
                     if isinstance(c_src, dict):
                         img = c_src.get("m", {}).get("src") or c_src.get("s", {}).get("src") or ""
 
-                    # 解析完整 HTML 內文並快取（秒開全文）
+                    # 完整解析 HTML 內文（支援 <p>、<pre>、<h2>/<h3>、<li>、<blockquote> 等所有格式）
                     raw_content = it.get("content") or ""
-                    paragraphs = []
-                    if raw_content:
-                        try:
-                            c_soup = BeautifulSoup(html.unescape(raw_content), "html.parser")
-                            for p in c_soup.find_all(["p", "div"]):
-                                txt = p.get_text().strip()
-                                if len(txt) > 15 and not any(kw in txt for kw in ["LINE ID", "Youtube", "按讚訂閱", "https://lin", "本公司所推薦", "未經授權", "翻印必究", "著作權", "莊佳螢分析師"]):
-                                    if txt not in paragraphs:
-                                        paragraphs.append(txt)
-                        except Exception:
-                            pass
+                    paragraphs = _extract_paragraphs_from_html_fragment(raw_content, min_len=15)
 
-                    # 寫入全域內文快取 (支援 newsId 與完整 link 雙重索引)
+                    # 若僅有 summary（少數快訊型文章），也提取備用
+                    raw_summary = it.get("summary") or ""
+                    if not paragraphs and raw_summary:
+                        paragraphs = _extract_paragraphs_from_html_fragment(raw_summary, min_len=15)
+
+                    # 寫入全域完整內文快取 (支援 newsId 與完整 link 雙重索引)
                     if paragraphs:
-                        if nid:
-                            CNYES_ARTICLE_CACHE[str(nid)] = paragraphs
-                        if link and link != "#":
-                            CNYES_ARTICLE_CACHE[link] = paragraphs
+                        _cache_article_paragraphs([str(nid) if nid else None, link], paragraphs)
 
-                    summary = it.get("summary") or (paragraphs[0] if paragraphs else "") or raw_content
+                    summary = raw_summary or (paragraphs[0] if paragraphs else "") or raw_content
                     summary = re.sub(r'<[^>]+>', '', html.unescape(summary))[:130].strip()
 
                     res.append({
@@ -2964,7 +3105,7 @@ def fetch_cnyes_market_news() -> list:
             print(f"[cnyes_market_news] 請求 {ep['url']} 失敗: {e}")
         return res
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
         futures = [executor.submit(_fetch_endpoint, ep) for ep in endpoints]
         for fut in concurrent.futures.as_completed(futures):
             for item in fut.result():
@@ -3115,13 +3256,11 @@ def api_news_content():
         return jsonify({"success": False, "error": "Missing url parameter"}), 400
         
     try:
-        import requests
         from bs4 import BeautifulSoup
-        import html
         import re
-        import time
+        import json
 
-        # 1. 優先從記憶體快取秒取（若來自即時市場新聞或先前已解析的新聞，0ms 回應，絕不逾時）
+        # 1. 優先從記憶體完整全文快取秒取（0ms 回應，絕不逾時）
         match = re.search(r'/news/id/(\d+)', url)
         news_id = match.group(1) if match else None
 
@@ -3145,168 +3284,162 @@ def api_news_content():
             except Exception as dec_err:
                 print(f"[api_news_content] Failed to decode Google News URL: {dec_err}")
 
-        # 3. 若為鉅亨網新聞且未在快取中，使用專用 TLS 容錯連線直接取得頁面
-        if "cnyes.com" in url:
-            try:
-                import ssl
-                import urllib.request
-                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
-                ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
-                req = urllib.request.Request(
-                    url,
-                    headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0 Safari/537.36",
-                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                        "Accept-Language": "zh-TW,zh;q=0.9",
-                        "Connection": "close"
-                    }
-                )
-                with urllib.request.urlopen(req, timeout=4, context=ctx) as r_cnyes:
-                    cnyes_html = r_cnyes.read()
-                    soup_cnyes = BeautifulSoup(cnyes_html, "html.parser")
-                    for u in soup_cnyes.find_all(['script', 'style', 'nav', 'header', 'footer', 'aside', 'iframe', 'form']):
-                        u.decompose()
-                    article_cnyes = soup_cnyes.find(id="article-container") or soup_cnyes.find("article") or soup_cnyes.find("main") or soup_cnyes
-                    cnyes_paras = []
-                    for p in article_cnyes.find_all("p"):
-                        txt = p.get_text().strip()
-                        if len(txt) > 20 and not any(kw in txt for kw in ["LINE ID", "Youtube", "按讚訂閱", "https://lin", "本公司所推薦", "未經授權", "翻印必究", "著作權", "莊佳螢分析師"]):
-                            if txt not in cnyes_paras:
-                                cnyes_paras.append(txt)
-                    if cnyes_paras:
-                        if news_id:
-                            CNYES_ARTICLE_CACHE[str(news_id)] = cnyes_paras
-                        CNYES_ARTICLE_CACHE[url] = cnyes_paras
-                        return jsonify({"success": True, "paragraphs": cnyes_paras})
-            except Exception as cnyes_err:
-                print(f"[api_news_content] 專用連線抓取 cnyes 失敗: {cnyes_err}")
-
-        # 4. 其他媒體或常規網站解析
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-            "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
-            "Connection": "close"
-        }
-        
+        # 3. 使用現代抗封鎖抓取器 (curl_cffi Chrome TLS 指紋模擬 -> urllib Legacy TLS -> requests)
+        raw_html_bytes = _fetch_url_html_robust(url, timeout=5)
         paragraphs = []
-        try:
-            resp = requests.get(url, headers=headers, timeout=6)
-            if resp.status_code == 200:
-                soup = BeautifulSoup(resp.content, "html.parser")
 
-                # (1) 優先從 JSON-LD 結構化資料中提取文章內文 (支援 CMoney, Yahoo 等現代 SPA/SSR 網站)
-                try:
-                    import json
-                    for s in soup.find_all('script', type=re.compile(r'application/ld\+json', re.I)):
-                        if not s.string: continue
-                        try:
-                            data = json.loads(s.string)
-                            items_to_check = data if isinstance(data, list) else [data]
-                            for item in items_to_check:
-                                if not isinstance(item, dict): continue
-                                body = item.get('articleBody') or item.get('text')
-                                if body and isinstance(body, str) and len(body.strip()) > 30:
-                                    for raw_p in body.splitlines():
-                                        p_clean = raw_p.strip()
-                                        if len(p_clean) > 10 and not any(kw in p_clean for kw in ["登入", "註冊", "下載APP", "版權所有"]):
-                                            paragraphs.append(p_clean)
-                                    if paragraphs: break
-                            if paragraphs: break
-                        except Exception: pass
-                except Exception: pass
+        def _add_para(text: str, min_len: int = 15):
+            cleaned = _clean_paragraph_text(text)
+            if len(cleaned) < min_len:
+                return
+            if any(kw in cleaned for kw in _NEWS_BOILERPLATE_KWS):
+                return
+            if cleaned not in paragraphs:
+                paragraphs.append(cleaned)
 
-                # 移除雜項
-                for unwanted in soup.find_all(['script', 'style', 'nav', 'header', 'footer', 'aside', 'iframe', 'form']):
-                    unwanted.decompose()
+        if raw_html_bytes:
+            soup = BeautifulSoup(raw_html_bytes, "html.parser")
 
-                if not paragraphs:
-                    if "cnyes.com" in url:
-                        article = soup.find(id="article-container") or soup.find("article") or soup.find("main") or soup
-                        for p in article.find_all("p"):
-                            text = p.get_text().strip()
-                            if len(text) > 20 and not any(kw in text for kw in ["LINE ID", "Youtube", "按讚訂閱", "https://lin", "本公司所推薦", "未經授權", "翻印必究", "著作權", "莊佳螢分析師"]):
-                                if text not in paragraphs:
-                                    paragraphs.append(text)
-                    elif "ltn.com.tw" in url:
-                        content_div = soup.find("div", class_="text") or soup.find("div", class_="whitecon")
-                        if content_div:
-                            for p in content_div.find_all("p", recursive=False):
-                                text = p.get_text().strip()
-                                if text and not p.find("span", class_="ph_b") and "點我下載" not in text and "不定期送" not in text:
-                                    paragraphs.append(text)
-                    elif "udn.com" in url:
-                        content_div = soup.find(id="article_body") or soup.find("section", id="article_body") or soup.find("section", class_="article-content__editor")
-                        if content_div:
-                            for p in content_div.find_all("p"):
-                                text = p.get_text().strip()
-                                if text and not p.get("class") and "圖／" not in text and "記者" not in text[:5]:
-                                    paragraphs.append(text)
-                                elif text and "記者" in text[:5] and len(text) > 20:
-                                    paragraphs.append(text)
-                    elif "ctee.com.tw" in url:
-                        content_div = soup.find("div", class_=re.compile(r"main-content|entry-content|article-content", re.I)) or soup.find("article")
-                        if content_div:
-                            for p in content_div.find_all("p"):
-                                text = p.get_text().strip()
-                                if len(text) > 15 and not any(kw in text for kw in ["延伸閱讀", "看更多"]):
-                                    paragraphs.append(text)
-                    elif "cna.com.tw" in url:
-                        content_div = soup.find("div", class_="paragraph") or soup.find("div", class_="centralContent")
-                        if content_div:
-                            for p in content_div.find_all("p"):
-                                text = p.get_text().strip()
-                                if len(text) > 15:
-                                    paragraphs.append(text)
-                    elif "chinatimes.com" in url:
-                        content_div = soup.find("div", class_="article-body") or soup.find("article")
-                        if content_div:
-                            for p in content_div.find_all("p"):
-                                text = p.get_text().strip()
-                                if len(text) > 15:
-                                    paragraphs.append(text)
-                    elif "cmoney.tw" in url:
-                        content_div = soup.find("div", class_=re.compile(r"articleContent|article-content|content|articleBody", re.I)) or soup.find("article")
-                        if content_div:
-                            for p in content_div.find_all(["p", "div"]):
-                                text = p.get_text().strip()
-                                if len(text) > 15 and not any(kw in text for kw in ["登入", "註冊", "股市爆料同學會", "下載APP", "立即追蹤"]):
-                                    if text not in paragraphs:
-                                        paragraphs.append(text)
-                    elif "yahoo.com" in url:
-                        content_div = soup.find("div", class_="caas-body") or soup.find("article")
-                        if content_div:
-                            for p in content_div.find_all("p"):
-                                text = p.get_text().strip()
-                                if len(text) > 10 and not any(kw in text for kw in ["延伸閱讀", "看更多", "Yahoo奇摩股市"]):
-                                    paragraphs.append(text)
+            # 先保存 JSON-LD 結構化內文作為備援（避免移除 <script> 後遺失）
+            jsonld_paragraphs = []
+            try:
+                for s in soup.find_all('script', type=re.compile(r'application/ld\+json', re.I)):
+                    if not s.string:
+                        continue
+                    try:
+                        data = json.loads(s.string)
+                        candidates = []
+                        if isinstance(data, list):
+                            candidates.extend(data)
+                        elif isinstance(data, dict):
+                            candidates.append(data)
+                            if isinstance(data.get('@graph'), list):
+                                candidates.extend(data['@graph'])
+                        for item in candidates:
+                            if not isinstance(item, dict):
+                                continue
+                            body = item.get('articleBody') or item.get('text')
+                            if body and isinstance(body, str) and len(body.strip()) > 40:
+                                lines = [l.strip() for l in body.splitlines() if len(l.strip()) >= 12]
+                                # 若 JSON-LD 未分段（整篇擠成一大段），依句號適度分段以利閱讀
+                                if len(lines) == 1 and len(lines[0]) > 250:
+                                    sentences = re.split(r'(?<=[。！？])', lines[0])
+                                    buf = ""
+                                    for sent in sentences:
+                                        buf += sent
+                                        if len(buf) >= 120:
+                                            if not any(kw in buf for kw in _NEWS_BOILERPLATE_KWS):
+                                                jsonld_paragraphs.append(buf.strip())
+                                            buf = ""
+                                    if buf.strip() and len(buf.strip()) >= 12:
+                                        jsonld_paragraphs.append(buf.strip())
+                                else:
+                                    for l in lines:
+                                        cleaned_l = _clean_paragraph_text(l)
+                                        if len(cleaned_l) >= 12 and not any(kw in cleaned_l for kw in _NEWS_BOILERPLATE_KWS):
+                                            if cleaned_l not in jsonld_paragraphs:
+                                                jsonld_paragraphs.append(cleaned_l)
+                                if jsonld_paragraphs:
+                                    break
+                        if jsonld_paragraphs:
+                            break
+                    except Exception:
+                        pass
+            except Exception:
+                pass
 
-                if not paragraphs:
-                    article = soup.find("article")
-                    target = article if article else soup.body
-                    if target:
-                        for p in target.find_all(["p", "div"]):
-                            text = p.get_text().strip()
-                            if len(text) > 25 and not any(kw in text for kw in ["登入", "註冊", "隱私權", "版權所有", "客服", "cookies", "廣告", "function()"]):
-                                if text not in paragraphs:
-                                    paragraphs.append(text)
-        except Exception as fetch_err:
-            print(f"[api_news_content] 請求 {url} 異常: {fetch_err}")
+            # 移除雜項元素
+            for unwanted in soup.find_all(['script', 'style', 'nav', 'header', 'footer', 'aside', 'iframe', 'form']):
+                unwanted.decompose()
 
-        # 5. 若成功解析出段落，儲存快取並回傳
+            # (1) 優先針對各大主流財經媒體精準解析 DOM（可保留最自然的段落排版）
+            if "cnyes.com" in url:
+                article = soup.find(id="article-container") or soup.find("article") or soup.find("main") or soup
+                for tag in article.find_all(["p", "pre", "h2", "h3", "li"]):
+                    if tag.name == "pre":
+                        for line in tag.get_text().splitlines():
+                            _add_para(line, min_len=18)
+                    else:
+                        _add_para(tag.get_text(), min_len=18)
+            elif "ltn.com.tw" in url:
+                content_div = soup.select_one("div.whitecon div.text") or soup.select_one("div.text.boxTitle")
+                if not content_div:
+                    for d in soup.find_all("div", class_="text"):
+                        if len(d.find_all("p")) >= 2:
+                            content_div = d
+                            break
+                if content_div:
+                    for p in content_div.find_all("p"):
+                        if p.find("span", class_="ph_b") or p.get("class") in (["appE1121"], ["ga_event"]):
+                            continue
+                        _add_para(p.get_text(), min_len=15)
+            elif "udn.com" in url:
+                content_div = soup.find(id="article_body") or soup.find("section", id="article_body") or soup.find("section", class_="article-content__editor")
+                if content_div:
+                    for p in content_div.find_all("p"):
+                        text = p.get_text().strip()
+                        if text and not p.get("class") and "圖／" not in text and "記者" not in text[:5]:
+                            _add_para(text, min_len=12)
+                        elif text and "記者" in text[:5] and len(text) > 20:
+                            _add_para(text, min_len=20)
+            elif "ctee.com.tw" in url:
+                content_div = soup.find("div", class_=re.compile(r"main-content|entry-content|article-content", re.I)) or soup.find("article")
+                if content_div:
+                    for p in content_div.find_all("p"):
+                        text = p.get_text().strip()
+                        if not any(kw in text for kw in ["延伸閱讀", "看更多"]):
+                            _add_para(text, min_len=15)
+            elif "cna.com.tw" in url:
+                content_div = soup.find("div", class_="paragraph") or soup.find("div", class_="centralContent")
+                if content_div:
+                    for p in content_div.find_all("p"):
+                        _add_para(p.get_text(), min_len=15)
+            elif "chinatimes.com" in url:
+                content_div = soup.find("div", class_="article-body") or soup.find("article")
+                if content_div:
+                    for p in content_div.find_all("p"):
+                        _add_para(p.get_text(), min_len=15)
+            elif "cmoney.tw" in url:
+                content_div = soup.find("div", class_=re.compile(r"articleContent|article-content|content|articleBody", re.I)) or soup.find("article")
+                if content_div:
+                    for p in content_div.find_all(["p", "div"]):
+                        if p.name == "div" and p.find(["p", "div"]):
+                            continue
+                        _add_para(p.get_text(), min_len=15)
+            elif "yahoo.com" in url:
+                content_div = soup.find("div", class_="caas-body") or soup.find("article")
+                if content_div:
+                    for p in content_div.find_all("p"):
+                        text = p.get_text().strip()
+                        if not any(kw in text for kw in ["延伸閱讀", "看更多", "Yahoo奇摩股市"]):
+                            _add_para(text, min_len=12)
+
+            # (2) 若站點專屬解析未取到內容，使用 JSON-LD 結構化內文
+            if not paragraphs and jsonld_paragraphs:
+                paragraphs = jsonld_paragraphs
+
+            # (3) 通用智慧 Readability 備援：自動鎖定主文章區提取段落
+            if not paragraphs:
+                target = soup.find("article") or soup.find("main") or soup.body
+                if target:
+                    for p in target.find_all("p"):
+                        text = p.get_text().strip()
+                        if len(text) > 22 and not any(kw in text for kw in ["登入", "註冊", "隱私權", "客服", "cookies", "廣告", "function("]):
+                            _add_para(text, min_len=22)
+
+        # 4. 若成功解析出完整內文，寫入全文快取並回傳
         if paragraphs:
-            if news_id:
-                CNYES_ARTICLE_CACHE[str(news_id)] = paragraphs
-            CNYES_ARTICLE_CACHE[url] = paragraphs
+            _cache_article_paragraphs([str(news_id) if news_id else None, url], paragraphs)
             return jsonify({"success": True, "paragraphs": paragraphs})
 
-        # 6. 若皆未擷取到，但快取中有備用摘要段落，優雅降級回傳摘要而非直接跳錯
-        if news_id and str(news_id) in CNYES_ARTICLE_CACHE:
-            fallback_paras = CNYES_ARTICLE_CACHE[str(news_id)]
-            if fallback_paras:
-                return jsonify({"success": True, "paragraphs": fallback_paras, "fallback": True})
+        # 5. 最終優雅降級：若目標站台暫時無法連線，改從備用摘要池回傳重點精華
+        fallback_paras = None
+        if news_id and str(news_id) in CNYES_SUMMARY_FALLBACK:
+            fallback_paras = CNYES_SUMMARY_FALLBACK[str(news_id)]
+        elif url in CNYES_SUMMARY_FALLBACK:
+            fallback_paras = CNYES_SUMMARY_FALLBACK[url]
+        if fallback_paras:
+            return jsonify({"success": True, "paragraphs": fallback_paras, "fallback": True})
 
         return jsonify({"success": False, "error": "暫無法由該新聞來源提取全文，請點擊下方按鈕前往原始網站閱讀。"})
             
