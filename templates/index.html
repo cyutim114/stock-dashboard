@@ -8576,6 +8576,10 @@
             const closeIcon = document.getElementById('sf-icon-close');
             if (hamburger) hamburger.style.display = 'block';
             if (closeIcon) closeIcon.style.display = 'none';
+            // 點擊「台股總覽」時，強制切回總覽列表（避免卡在上次開的個股詳情頁）
+            if (viewId === 'analysis' && typeof analysisGoBack === 'function') {
+                analysisGoBack();
+            }
             // Use the existing SPA router
             if (typeof navigateTo === 'function') navigateTo(viewId);
         }
@@ -9624,14 +9628,6 @@
                 setTimeout(analysisInit, 50);
             }
 
-            // ⚙️ 設
-            updateAIVisibility(viewId);
-
-            // 📊 股市分析頁面初始化
-            if (viewId === 'analysis' && typeof analysisInit === 'function') {
-                setTimeout(analysisInit, 50);
-            }
-
             // ⚙️ 設定頁面：載入個人資料與設定資訊
             if (viewId === 'settings') {
                 if (typeof wbLoadProfile === 'function') {
@@ -9669,15 +9665,136 @@
             }
         });
 
+        // 徹底重置 SPA 記憶體、DOM 面板與暫存狀態（防止切換帳號或重新登入時吃到上個帳號／上次開的頁面）
+        function resetAppStateForAuth() {
+            try {
+                // 1. 停止台股總覽背景輪詢計時器
+                if (typeof analysisIndexTimer !== 'undefined' && analysisIndexTimer) {
+                    clearInterval(analysisIndexTimer);
+                    analysisIndexTimer = null;
+                }
+                if (typeof analysisRealtimeTimer !== 'undefined' && analysisRealtimeTimer) {
+                    clearInterval(analysisRealtimeTimer);
+                    analysisRealtimeTimer = null;
+                }
+
+                // 2. 重置「台股總覽」：強制關閉個股詳情、切回總覽列表、清空搜尋／篩選／分類／頁碼
+                if (typeof analysisGoBack === 'function') analysisGoBack();
+                const listPanel = document.getElementById('analysis-list-panel');
+                const detailPanel = document.getElementById('analysis-detail-panel');
+                if (listPanel) listPanel.classList.remove('hidden');
+                if (detailPanel) detailPanel.classList.add('hidden');
+
+                if (typeof analysisWatchlistSet !== 'undefined' && analysisWatchlistSet) analysisWatchlistSet.clear();
+                if (typeof analysisAllStocks !== 'undefined') analysisAllStocks = [];
+                if (typeof analysisCurrentCategory !== 'undefined') analysisCurrentCategory = 'all';
+                if (typeof analysisCurrentPage !== 'undefined') analysisCurrentPage = 1;
+                if (typeof analysisSearchQuery !== 'undefined') analysisSearchQuery = '';
+                if (typeof analysisFilterTypes !== 'undefined') analysisFilterTypes = [];
+                if (typeof analysisFilterIndustries !== 'undefined') analysisFilterIndustries = [];
+                if (typeof analysisFilterRisks !== 'undefined') analysisFilterRisks = [];
+                if (typeof analysisSortField !== 'undefined') analysisSortField = '';
+                if (typeof analysisSortDir !== 'undefined') analysisSortDir = 'desc';
+
+                const analysisSearchInput = document.getElementById('analysis-search-input');
+                if (analysisSearchInput) analysisSearchInput.value = '';
+                document.querySelectorAll('#analysis-filter-modal input[type="checkbox"]').forEach(chk => chk.checked = false);
+                document.querySelectorAll('.analysis-cat-btn').forEach(b => {
+                    b.classList.remove('bg-slate-900', 'text-white', 'active');
+                    b.classList.add('bg-gray-50', 'text-gray-600');
+                });
+                const allCatBtn = document.getElementById('acat-all');
+                if (allCatBtn) {
+                    allCatBtn.classList.add('bg-slate-900', 'text-white', 'active');
+                    allCatBtn.classList.remove('bg-gray-50', 'text-gray-600');
+                }
+                const indLabel = document.getElementById('analysis-industry-selected-label');
+                if (indLabel) indLabel.textContent = '更多產業';
+                const indBtn = document.getElementById('analysis-industry-dropdown-btn');
+                if (indBtn) {
+                    indBtn.classList.remove('border-brandBlue', 'text-brandBlue', 'bg-blue-50/50');
+                    indBtn.classList.add('bg-white', 'text-gray-700', 'border-gray-200');
+                }
+
+                // 3. 重置自選清單狀態
+                if (typeof wbWatchlists !== 'undefined') wbWatchlists = [];
+                if (typeof wbActiveListId !== 'undefined') wbActiveListId = null;
+                if (typeof _wbExpandedCode !== 'undefined') _wbExpandedCode = null;
+
+                // 4. 重置新聞分頁與自選股新聞快取（切回「大盤財經新聞」）
+                if (typeof allWatchlistNewsData !== 'undefined') allWatchlistNewsData = [];
+                if (typeof wlNewsFilterCode !== 'undefined') wlNewsFilterCode = null;
+                if (typeof currentNewsMode !== 'undefined') currentNewsMode = 'market';
+                window._newsDetailCache = {};
+                const marketModeBtn = document.getElementById('btn-mode-market');
+                if (typeof switchNewsMode === 'function' && marketModeBtn) {
+                    switchNewsMode('market', marketModeBtn);
+                }
+
+                // 5. 重置智慧選股狀態
+                if (typeof window.sstResetState === 'function') window.sstResetState();
+
+                // 6. 靜默清除 AI 聊天紀錄並關閉聊天視窗
+                if (typeof aiChatHistory !== 'undefined') aiChatHistory = [];
+                if (typeof clearSelectedAIChatImage === 'function') clearSelectedAIChatImage();
+                const aiBody = document.getElementById('ai-chat-messages');
+                if (aiBody) {
+                    aiBody.innerHTML = `
+                        <div class="ai-message system">
+                            <div class="message-content">
+                                您好！我是您的 <strong>股Friend AI智慧助理</strong> (小藍)。我可以為您解讀股市行情、技術指標、K線型態，也能協助您熟悉本系統的各項強大功能喔！📈
+                                <div class="text-muted mt-1" style="font-size: 0.75rem; border-top: 1px dashed #cbd5e0; padding-top: 4px;">💡 提示：點擊下方快捷按鈕，或隨時詢問我系統各項功能的操作方式！</div>
+                            </div>
+                        </div>
+                    `;
+                }
+                const aiWindow = document.getElementById('ai-chat-window');
+                if (aiWindow) aiWindow.classList.add('d-none');
+
+                // 7. 關閉任何進行中的新手導覽與清除暫存旗標
+                if (window._activeDriverObj && typeof window._activeDriverObj.destroy === 'function') {
+                    try { window._activeDriverObj.destroy(); } catch (e) { }
+                    window._activeDriverObj = null;
+                }
+                window._isAppTourRunning = false;
+                document.body.classList.remove('tour-active');
+                sessionStorage.removeItem('trigger_first_tour');
+                sessionStorage.removeItem('show_login_briefing');
+
+                // 8. 還原手機底部 TabBar 第 5 個按鈕（避免前一個管理員帳號把「設定」覆寫成「後台」）
+                const settingsTab = document.getElementById('sf-tab-settings');
+                if (settingsTab) {
+                    settingsTab.onclick = () => sfNavigate('settings');
+                    const label = settingsTab.querySelector('.sf-tab-label');
+                    if (label) label.textContent = '設定';
+                    const icon = settingsTab.querySelector('.sf-tab-icon-wrap i');
+                    if (icon) icon.className = 'fa-solid fa-gear';
+                }
+
+                // 9. 回到頁面頂部
+                window.scrollTo(0, 0);
+            } catch (err) {
+                console.warn('resetAppStateForAuth warning:', err);
+            }
+        }
+
         // 登出 JavaScript 處理
         async function wbLogout() {
             try {
-                const resp = await fetch('/api/auth/logout', { method: 'POST' });
+                const resp = await fetch('/api/auth/logout', { method: 'POST', cache: 'no-store' });
                 const data = await resp.json();
                 currentUser = null;
                 window.userQuizCompleted = null;
-                if (typeof window.sstResetState === 'function') window.sstResetState();
+                resetAppStateForAuth();
+                // 清空登入／註冊表單輸入框
+                const loginForm = document.getElementById('login-form');
+                if (loginForm) loginForm.reset();
+                const registerForm = document.getElementById('register-form');
+                if (registerForm) registerForm.reset();
                 updateUIForGuest();
+                try {
+                    window.history.replaceState({ view: 'home' }, '', '/');
+                } catch (e) { }
                 navigateTo('home');
                 wbShowToast(data.message || '已成功登出！', 'success');
             } catch (e) {
@@ -9691,7 +9808,7 @@
 
         async function checkAuthStatus() {
             try {
-                const resp = await fetch('/api/auth/status');
+                const resp = await fetch('/api/auth/status', { cache: 'no-store' });
                 const data = await resp.json();
                 if (data.logged_in) {
                     currentUser = data.user;
@@ -9876,12 +9993,12 @@
                             wbShowToast(data.error, 'error');
                         } else {
                             wbShowToast(data.message, 'success');
+                            resetAppStateForAuth();
                             currentUser = data.user;
-                            if (typeof window.sstResetState === 'function') window.sstResetState();
 
                             if (!currentUser.is_admin) {
                                 try {
-                                    const pResp = await fetch('/api/smart-stock/my-profile');
+                                    const pResp = await fetch('/api/smart-stock/my-profile', { cache: 'no-store' });
                                     const pData = await pResp.json();
                                     window.userQuizCompleted = !!(pData && pData.profile);
                                 } catch (e) {
@@ -9894,17 +10011,22 @@
                             if (currentUser.is_admin) {
                                 sessionStorage.removeItem('show_login_briefing');
                                 updateUIForLoggedInUser();
+                                try { window.history.replaceState({ view: 'admin' }, '', '/admin'); } catch (e) { }
                                 navigateTo('admin');
                             } else if (window.userQuizCompleted === false) {
                                 sessionStorage.removeItem('show_login_briefing');
                                 updateUIForLoggedInUser();
                                 wbShowToast('歡迎！請先完成投資風險評估問卷以啟用完整功能 🎯', 'info');
+                                try { window.history.replaceState({ view: 'recommendations' }, '', '/recommendations'); } catch (e) { }
                                 navigateTo('recommendations');
                             } else {
                                 sessionStorage.setItem('show_login_briefing', 'true');
                                 // 登入後立即觸發背景 AI 掃描（不阻塞）
                                 fetch('/api/watchbot/scan_background', { method: 'POST' }).catch(() => { });
                                 updateUIForLoggedInUser();
+                                // 強制回到台股總覽列表頁（不保留上次個股詳情或任何舊分頁）
+                                if (typeof analysisGoBack === 'function') analysisGoBack();
+                                try { window.history.replaceState({ view: 'analysis' }, '', '/analysis'); } catch (e) { }
                                 navigateTo('analysis');
                             }
                         }
@@ -9941,16 +10063,17 @@
                             wbShowToast(data.error, 'error');
                         } else {
                             wbShowToast(data.message, 'success');
+                            resetAppStateForAuth();
                             currentUser = data.user;
                             window.userQuizCompleted = false; // 新註冊用戶需先進行風險評估問卷
-                            sessionStorage.removeItem('show_login_briefing'); // 確保剛註冊不跳出快報彈窗
-                            if (typeof window.sstResetState === 'function') window.sstResetState();
 
                             // 註冊後立即觸發背景 AI 掃描（不阻塞）
                             fetch('/api/watchbot/scan_background', { method: 'POST' }).catch(() => { });
                             updateUIForLoggedInUser();
                             sessionStorage.setItem('trigger_first_tour', 'true');
                             wbShowToast('歡迎加入股Friend！正為您啟動系統關鍵功能導覽 📖', 'info');
+                            if (typeof analysisGoBack === 'function') analysisGoBack();
+                            try { window.history.replaceState({ view: 'analysis' }, '', '/analysis'); } catch (e) { }
                             navigateTo('analysis');
                             setTimeout(() => { if (typeof window.startAppTour === 'function') window.startAppTour(false); }, 500);
                         }
@@ -10030,8 +10153,18 @@
         // Initialize view based on current path
         const initialPath = window.location.pathname.substring(1) || 'home';
         checkAuthStatus().then(() => {
-            if (currentUser && !currentUser.is_admin && window.userQuizCompleted === false) {
-                navigateTo('recommendations');
+            if (currentUser) {
+                if (currentUser.is_admin) {
+                    const targetView = ['admin', 'settings', 'home'].includes(initialPath) ? initialPath : 'admin';
+                    navigateTo(targetView);
+                } else if (window.userQuizCompleted === false && sessionStorage.getItem('trigger_first_tour') !== 'true') {
+                    navigateTo('recommendations');
+                } else if (['login', 'register', 'logout'].includes(initialPath)) {
+                    if (typeof analysisGoBack === 'function') analysisGoBack();
+                    navigateTo('analysis');
+                } else {
+                    navigateTo(initialPath);
+                }
             } else {
                 navigateTo(initialPath);
             }

@@ -1640,7 +1640,22 @@ async def get_stock_profile_data(code: str):
 @app.route('/pattern')
 def index():
     """SPA Frontend Routes"""
-    return render_template('index.html')
+    from flask import make_response
+    resp = make_response(render_template('index.html'))
+    resp.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    resp.headers['Pragma'] = 'no-cache'
+    resp.headers['Expires'] = '0'
+    return resp
+
+
+@app.after_request
+def _add_auth_no_cache_headers(response):
+    """避免瀏覽器快取身分驗證 API 回應，防止切換帳號時吃到舊帳號狀態"""
+    if request.path.startswith('/api/auth/') or request.path.startswith('/api/smart-stock/my-profile'):
+        response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+        response.headers['Pragma'] = 'no-cache'
+        response.headers['Expires'] = '0'
+    return response
 
 
 @app.route("/api/header")
@@ -4981,7 +4996,8 @@ def api_auth_register():
         if not user:
             return jsonify({'error': '用戶名或電子郵件已被註冊'}), 400
 
-        # 註冊成功後自動幫用戶登入
+        # 註冊成功後先清空舊 session 再寫入新用戶登入狀態
+        session.clear()
         session['user_id'] = user.id
         session['username'] = user.username
         session['name'] = user.name
@@ -5019,6 +5035,8 @@ def api_auth_login():
         if not user:
             return jsonify({'error': '用戶名或密碼錯誤'}), 401
 
+        # 登入前先清空舊 session，徹底杜絕跨帳號殘留
+        session.clear()
         session['user_id'] = user.id
         session['username'] = user.username
         session['name'] = user.name
@@ -5042,11 +5060,8 @@ def api_auth_login():
 
 @app.route('/api/auth/logout', methods=['POST'])
 def api_auth_logout():
-    """使用者登出"""
-    session.pop('user_id', None)
-    session.pop('username', None)
-    session.pop('name', None)
-    session.pop('is_admin', None)
+    """使用者登出（徹底清空整個 Flask session）"""
+    session.clear()
     return jsonify({'success': True, 'message': '已成功登出'})
 
 
