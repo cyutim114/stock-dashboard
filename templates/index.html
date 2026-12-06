@@ -7779,6 +7779,8 @@
         <script>
                 (function () {
                     let selectedFile = null;
+                    let progressInterval = null;
+                    let patternRunToken = 0;
 
                     const UPLOAD_BTN_ACTIVE = 'px-10 py-3.5 bg-[#1A56DB] hover:bg-blue-700 text-white font-bold text-base md:text-lg rounded-2xl shadow-lg transition transform active:scale-95 cursor-pointer border-0';
                     const UPLOAD_BTN_DISABLED = 'px-10 py-3.5 bg-[#1A56DB] text-white font-bold text-base md:text-lg rounded-2xl shadow-md transition opacity-50 cursor-not-allowed border-0';
@@ -7984,6 +7986,12 @@
                         const percentText = document.getElementById('progress-percent');
                         const statusText = document.getElementById('progress-status-text');
                         let width = 0;
+                        const runToken = ++patternRunToken;
+
+                        if (progressInterval) {
+                            clearInterval(progressInterval);
+                            progressInterval = null;
+                        }
 
                         const phrases = [
                             { limit: 25, text: "讀取K線邊緣卷積層..." },
@@ -7992,24 +8000,33 @@
                             { limit: 100, text: "分析報告生成就緒！" }
                         ];
 
-                        const interval = setInterval(() => {
+                        progressInterval = setInterval(() => {
+                            if (runToken !== patternRunToken) {
+                                clearInterval(progressInterval);
+                                progressInterval = null;
+                                return;
+                            }
                             if (width >= 100) {
-                                clearInterval(interval);
+                                clearInterval(progressInterval);
+                                progressInterval = null;
                                 setTimeout(() => {
-                                    uploadAndAnalyzeImage();
+                                    if (runToken === patternRunToken) {
+                                        uploadAndAnalyzeImage(runToken);
+                                    }
                                 }, 300);
                             } else {
                                 width += Math.floor(Math.random() * 5) + 2;
                                 if (width > 100) width = 100;
-                                progressBar.style.width = width + '%';
-                                percentText.innerText = width + '%';
+                                if (progressBar) progressBar.style.width = width + '%';
+                                if (percentText) percentText.innerText = width + '%';
                                 const cur = phrases.find(p => width <= p.limit);
-                                if (cur) statusText.innerText = cur.text;
+                                if (cur && statusText) statusText.innerText = cur.text;
                             }
                         }, 70);
                     }
 
-                    async function uploadAndAnalyzeImage() {
+                    async function uploadAndAnalyzeImage(runToken) {
+                        if (!selectedFile || runToken !== patternRunToken) return;
                         try {
                             const formData = new FormData();
                             formData.append('image', selectedFile);
@@ -8027,20 +8044,22 @@
                             });
 
                             const data = await resp.json();
+                            if (runToken !== patternRunToken) return; // 已離開頁面或已重置，忽略過期回傳
                             if (data.error) {
                                 throw new Error(data.error);
                             }
 
                             renderPatternResults(data, stockCode);
                         } catch (err) {
+                            if (runToken !== patternRunToken) return;
                             console.error(err);
+                            resetFlow();
                             const errBlock = document.getElementById('flow-error-block');
                             const errMsg = document.getElementById('flow-error-msg');
                             if (errBlock && errMsg) {
                                 errMsg.textContent = err.message || '偵測失敗，請重試。';
                                 errBlock.classList.remove('hidden');
                             }
-                            resetFlow();
                         }
                     }
 
@@ -8192,17 +8211,49 @@
 
                     window.resetFlow = function () {
                         selectedFile = null;
-                        document.getElementById('main-flow-card').classList.remove('hidden');
-                        document.getElementById('main-flow-footer').classList.remove('hidden');
-                        document.getElementById('step4-view').classList.add('hidden');
-                        document.getElementById('step2-view').classList.add('hidden');
-                        document.getElementById('step3-view').classList.add('hidden');
-                        document.getElementById('step1-view').classList.remove('hidden');
+                        patternRunToken++;
+                        if (progressInterval) {
+                            clearInterval(progressInterval);
+                            progressInterval = null;
+                        }
+
+                        const mainCard = document.getElementById('main-flow-card');
+                        const mainFooter = document.getElementById('main-flow-footer');
+                        const step1 = document.getElementById('step1-view');
+                        const step2 = document.getElementById('step2-view');
+                        const step3 = document.getElementById('step3-view');
+                        const step4 = document.getElementById('step4-view');
+                        if (mainCard) mainCard.classList.remove('hidden');
+                        if (mainFooter) mainFooter.classList.remove('hidden');
+                        if (step4) step4.classList.add('hidden');
+                        if (step2) step2.classList.add('hidden');
+                        if (step3) step3.classList.add('hidden');
+                        if (step1) step1.classList.remove('hidden');
+
+                        const errBlock = document.getElementById('flow-error-block');
+                        const errMsg = document.getElementById('flow-error-msg');
+                        if (errBlock) errBlock.classList.add('hidden');
+                        if (errMsg) errMsg.textContent = '';
 
                         const progressBar = document.getElementById('real-progress-bar');
                         const percentText = document.getElementById('progress-percent');
+                        const statusText = document.getElementById('progress-status-text');
                         if (progressBar) progressBar.style.width = '0%';
                         if (percentText) percentText.innerText = '0%';
+                        if (statusText) statusText.innerText = '載入圖像陣列...';
+
+                        // 清空舊預覽圖與舊分析報告內容
+                        ['preview-image', 'loading-thumb-image', 'report-thumb-image'].forEach(id => {
+                            const img = document.getElementById(id);
+                            if (img) img.removeAttribute('src');
+                        });
+                        const cardsContainer = document.getElementById('pattern-cards-container');
+                        if (cardsContainer) cardsContainer.innerHTML = '';
+                        const reportBadge = document.getElementById('report-stock-badge');
+                        if (reportBadge) {
+                            reportBadge.textContent = '';
+                            reportBadge.classList.add('hidden');
+                        }
 
                         const fileInput = document.getElementById('kline-file-input');
                         if (fileInput) fileInput.value = '';
@@ -8218,12 +8269,16 @@
                         }
                         const confirmBtn = document.getElementById('confirm-stock-btn');
                         if (confirmBtn) {
+                            confirmBtn.disabled = false;
                             confirmBtn.textContent = '確認';
                             confirmBtn.className = CONFIRM_BTN_ACTIVE;
                             delete confirmBtn.dataset.state;
                         }
                         const validateMsg = document.getElementById('stock-validate-msg');
-                        if (validateMsg) validateMsg.classList.add('hidden');
+                        if (validateMsg) {
+                            validateMsg.textContent = '';
+                            validateMsg.classList.add('hidden');
+                        }
 
                         const uploadBtn = document.getElementById('upload-kline-btn');
                         if (uploadBtn) {
@@ -8232,8 +8287,10 @@
                             uploadBtn.className = UPLOAD_BTN_DISABLED;
                         }
 
-                        document.getElementById('flow-title').innerText = "AI 型態辨識";
-                        document.getElementById('flow-dot').className = "w-2.5 h-2.5 rounded-full bg-amber-500 animate-pulse";
+                        const flowTitle = document.getElementById('flow-title');
+                        const flowDot = document.getElementById('flow-dot');
+                        if (flowTitle) flowTitle.innerText = "型態辨識";
+                        if (flowDot) flowDot.className = "w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0 inline-block";
                     };
                 })();
         </script>
@@ -9564,6 +9621,12 @@
 
 
 
+            // 若正要離開「型態辨識」頁面，立即重置並中止未完成的分析進度
+            const patternViewEl = document.getElementById('view-pattern');
+            if (viewId !== 'pattern' && patternViewEl && !patternViewEl.classList.contains('d-none') && typeof window.resetFlow === 'function') {
+                window.resetFlow();
+            }
+
             const views = document.querySelectorAll('.spa-view');
             views.forEach(v => v.classList.add('d-none'));
 
@@ -9626,6 +9689,11 @@
             // 📊 股市分析頁面初始化
             if (viewId === 'analysis' && typeof analysisInit === 'function') {
                 setTimeout(analysisInit, 50);
+            }
+
+            // 👁️ 型態辨識頁面：每次進入或切換離開再回來時自動重置回初始 Step 1 狀態
+            if (viewId === 'pattern' && typeof window.resetFlow === 'function') {
+                window.resetFlow();
             }
 
             // ⚙️ 設定頁面：載入個人資料與設定資訊
@@ -9731,8 +9799,9 @@
                     switchNewsMode('market', marketModeBtn);
                 }
 
-                // 5. 重置智慧選股狀態
+                // 5. 重置智慧選股與型態辨識狀態
                 if (typeof window.sstResetState === 'function') window.sstResetState();
+                if (typeof window.resetFlow === 'function') window.resetFlow();
 
                 // 6. 靜默清除 AI 聊天紀錄並關閉聊天視窗
                 if (typeof aiChatHistory !== 'undefined') aiChatHistory = [];
