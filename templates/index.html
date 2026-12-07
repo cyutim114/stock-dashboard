@@ -5508,7 +5508,7 @@
                 const isWatched = analysisWatchlistSet.has(code);
                 const codeE = code.replace(/"/g, '&quot;');
 
-                let rowHtml = '<tr class="hover:bg-blue-50/30 transition cursor-pointer" onclick="analysisRowClick(event,\'' + codeE + '\')" data-code="' + codeE + '">';
+                let rowHtml = '<tr class="hover:bg-blue-50/30 transition cursor-pointer" onclick="analysisRowClick(event,\'' + codeE + '\')" onmouseenter="analysisPrefetchTicker(\'' + codeE + '\')" onmouseleave="analysisCancelPrefetch()" data-code="' + codeE + '">';
                 rowHtml += '<td class="px-3 py-3.5 text-center whitespace-nowrap" style="width: 52px;">' +
                     '    <button class="analysis-star-btn p-1.5 transition active:scale-90 mx-auto block border-0 bg-transparent ' + (isWatched ? 'starred text-yellow-400' : 'text-gray-300 hover:text-gray-400') + '" onclick="analysisToggleStar(event,this,\'' + codeE + '\')" data-code="' + codeE + '" title="' + (isWatched ? '已在自選清單' : '加入自選股') + '">' +
                     '        <i class="' + (isWatched ? 'fa-solid' : 'fa-regular') + ' fa-star text-base"></i>' +
@@ -5681,6 +5681,54 @@
             await handleStarClick(null, btn, analysisCurrentSymbol);
         }
 
+        const _tickerClientCache = new Map();
+        const _tickerInFlightMap = new Map();
+        let _tickerPrefetchTimer = null;
+
+        function fetchTickerCached(code) {
+            const now = Date.now();
+            const hit = _tickerClientCache.get(code);
+            if (hit && (now - hit.ts) < 180000) {
+                return Promise.resolve(hit.data);
+            }
+            if (_tickerInFlightMap.has(code)) {
+                return _tickerInFlightMap.get(code);
+            }
+            const p = fetch('/api/ticker/' + encodeURIComponent(code))
+                .then(r => r.json())
+                .then(data => {
+                    _tickerInFlightMap.delete(code);
+                    if (data && !data.error) {
+                        _tickerClientCache.set(code, { ts: Date.now(), data });
+                    }
+                    return data;
+                })
+                .catch(err => {
+                    _tickerInFlightMap.delete(code);
+                    throw err;
+                });
+            _tickerInFlightMap.set(code, p);
+            return p;
+        }
+
+        function analysisPrefetchTicker(code) {
+            if (!code) return;
+            const hit = _tickerClientCache.get(code);
+            if (hit && (Date.now() - hit.ts) < 180000) return;
+            if (_tickerInFlightMap.has(code)) return;
+            if (_tickerPrefetchTimer) clearTimeout(_tickerPrefetchTimer);
+            _tickerPrefetchTimer = setTimeout(() => {
+                fetchTickerCached(code).catch(() => { });
+            }, 120);
+        }
+
+        function analysisCancelPrefetch() {
+            if (_tickerPrefetchTimer) {
+                clearTimeout(_tickerPrefetchTimer);
+                _tickerPrefetchTimer = null;
+            }
+        }
+
         async function analysisShowDetail(code) {
             analysisCurrentSymbol = code;
             currentSymbol = code;
@@ -5690,13 +5738,44 @@
                 fetch('/api/stock/' + encodeURIComponent(code) + '/trend_analysis').catch(function () { });
             } catch (e) { }
 
+            const knownStockPre = (typeof analysisAllStocks !== 'undefined' ? analysisAllStocks.find(s => s.code === code) : null);
+
             document.getElementById('analysis-list-panel').classList.add('hidden');
             document.getElementById('analysis-detail-panel').classList.remove('hidden');
-            document.getElementById('analysis-detail-name').textContent = code;
-            document.getElementById('analysis-detail-code').textContent = '';
-            document.getElementById('analysis-detail-price').textContent = '—';
-            document.getElementById('analysis-detail-change').textContent = '';
-            document.getElementById('analysis-detail-tags').innerHTML = '';
+            // ⚡ 0ms 先用總覽快取資料瞬間渲染標題、價格、產業，消除等待空白感
+            document.getElementById('analysis-detail-name').textContent = (knownStockPre && knownStockPre.name) ? knownStockPre.name : code;
+            document.getElementById('analysis-detail-code').textContent = '(' + code + ')';
+            const prePriceEl = document.getElementById('analysis-detail-price');
+            const preChangeEl = document.getElementById('analysis-detail-change');
+            if (knownStockPre && knownStockPre.price != null && !isNaN(knownStockPre.price)) {
+                prePriceEl.textContent = Number(knownStockPre.price).toLocaleString('zh-TW', { minimumFractionDigits: 2 });
+                const prePct = knownStockPre.change_pct;
+                if (prePct != null && !isNaN(prePct)) {
+                    if (prePct > 0) { prePriceEl.style.color = '#ef4444'; preChangeEl.textContent = '▲ +' + Number(prePct).toFixed(2) + '%'; preChangeEl.style.color = '#ef4444'; }
+                    else if (prePct < 0) { prePriceEl.style.color = '#10b981'; preChangeEl.textContent = '▼ ' + Number(prePct).toFixed(2) + '%'; preChangeEl.style.color = '#10b981'; }
+                    else { prePriceEl.style.color = '#d1d5db'; preChangeEl.textContent = '0.00%'; preChangeEl.style.color = '#9ca3af'; }
+                } else {
+                    preChangeEl.textContent = '';
+                }
+            } else {
+                prePriceEl.textContent = '—';
+                preChangeEl.textContent = '';
+            }
+            document.getElementById('analysis-detail-tags').innerHTML = (knownStockPre && knownStockPre.industry && knownStockPre.industry !== 'N/A')
+                ? '<span class="px-2 py-0.5 bg-gray-100 rounded-md text-[9px] font-bold text-gray-500">' + escapeHTML(knownStockPre.industry) + '</span>'
+                : '';
+            const infoNameEl = document.getElementById('ainfo-name');
+            if (infoNameEl) infoNameEl.textContent = (knownStockPre && knownStockPre.name) ? knownStockPre.name : code;
+            const infoIndEl = document.getElementById('ainfo-industry');
+            if (infoIndEl) infoIndEl.textContent = (knownStockPre && knownStockPre.industry && knownStockPre.industry !== 'N/A') ? knownStockPre.industry : '載入中...';
+            ['ainfo-mktcap', 'ainfo-pe', 'ainfo-pb', 'ainfo-beta', 'ainfo-ma50', 'ainfo-ma200'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.textContent = '載入中...';
+            });
+            const preWebEl = document.getElementById('ainfo-website');
+            if (preWebEl) { preWebEl.textContent = '載入中...'; preWebEl.href = '#'; }
+            const preDescEl = document.getElementById('ainfo-desc');
+            if (preDescEl) preDescEl.textContent = '正在載入公司基本資料...';
 
             const detailStar = document.getElementById('analysis-detail-star');
             if (analysisWatchlistSet.has(code)) {
@@ -5710,8 +5789,8 @@
             analysisDetailTab('info');
 
             try {
-                const resp = await fetch('/api/ticker/' + encodeURIComponent(code));
-                const data = await resp.json();
+                const data = await fetchTickerCached(code);
+                if (analysisCurrentSymbol !== code) return;
                 if (data.error) { if (typeof wbShowToast === 'function') wbShowToast('\u8f09\u5165\u5931\u6557\uff1a' + data.error, 'error'); return; }
 
                 const company = data.company || {};

@@ -115,6 +115,43 @@ class BetaCalculator:
         expected_return = self.risk_free_rate + beta * market_risk_premium
         return float(expected_return)
 
+    def calculate_beta_from_series(self, close_prices: pd.Series) -> Optional[float]:
+        """
+        直接使用已知的個股收盤價時間序列（例如本地 PostgreSQL DailyPrice）計算 CAPM 超額報酬 Beta，
+        免去重複呼叫 yfinance 下載，將耗時壓縮至 < 2ms。
+        """
+        if self.market_excess_returns is None or len(self.market_excess_returns) < 30:
+            return None
+        if close_prices is None or len(close_prices) < 35:
+            return None
+        try:
+            s = close_prices.dropna().sort_index()
+            if len(s) < 35:
+                return None
+            # 統一移除時區並以日期對齊（避免 tz-aware 與 tz-naive 交集為空）
+            s_idx = pd.to_datetime(s.index).tz_localize(None).normalize()
+            s = pd.Series(s.values, index=s_idx)
+            s = s[~s.index.duplicated(keep='last')]
+
+            m_idx = pd.to_datetime(self.market_excess_returns.index).tz_localize(None).normalize()
+            m_excess = pd.Series(self.market_excess_returns.values, index=m_idx)
+            m_excess = m_excess[~m_excess.index.duplicated(keep='last')]
+
+            stock_returns = s.pct_change().dropna()
+            stock_excess_returns = stock_returns - self.daily_rf
+
+            common_dates = m_excess.index.intersection(stock_excess_returns.index)
+            if len(common_dates) < 30:
+                return None
+
+            m_arr = np.asarray(m_excess.reindex(common_dates), dtype=float).flatten()
+            s_arr = np.asarray(stock_excess_returns.reindex(common_dates), dtype=float).flatten()
+            mask = ~(np.isnan(m_arr) | np.isnan(s_arr))
+            return self._estimate_capm_beta(s_arr[mask], m_arr[mask])
+        except Exception as e:
+            print(f"本地序列計算 CAPM Beta 失敗: {e}")
+            return None
+
     def calculate_beta(self, stock_code: str) -> Optional[float]:
         """
         使用 CAPM 超額報酬迴歸計算單支股票的 Beta 係數
