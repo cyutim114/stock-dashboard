@@ -2746,7 +2746,7 @@ def fetch_cnyes_stock_news(code: str, name: str = None, limit: int = 10) -> list
     from datetime import datetime
 
     items = []
-    clean_code = str(code).replace('.TW', '').replace('.TWO', '').strip()
+    clean_code = str(code).replace('.TWO', '').replace('.TW', '').strip()
     query = clean_code
     if name:
         clean_name = name.split('(')[0].strip()
@@ -2882,7 +2882,7 @@ def fetch_domestic_news_for_stock(code, name=None):
     第一優先：採用鉅亨網現代逆向 JSON API（精準、高速、帶封面圖與摘要）
     自動降級：若無數據或暫時超時，自動切換至 Google News RSS 傳統備援
     """
-    clean_code = str(code).replace('.TW', '').replace('.TWO', '').strip()
+    clean_code = str(code).replace('.TWO', '').replace('.TW', '').strip()
     if not name:
         try:
             from db_service import get_stock_name
@@ -3594,7 +3594,7 @@ def format_news_to_markdown(raw_news):
 @app.route('/api/stock_news/<symbol>')
 def api_stock_news(symbol):
     try:
-        code = symbol.replace('.TW', '').replace('.TWO', '')
+        code = symbol.replace('.TWO', '').replace('.TW', '')
         domestic_news = fetch_domestic_news_for_stock(code)
         
         parts = []
@@ -3616,19 +3616,46 @@ def api_stock_news(symbol):
 # 以下為整合自 icandoit 的新功能 API
 # ===================================================================
 
+_STOCK_MARKET_MAP_CACHE = {"ts": 0.0, "map": {}}
+
+
+def _get_stock_market_map() -> dict:
+    """快取資料庫中所有台股的上市／上櫃市場別，讓 _normalize_symbol 正確區分 .TW 與 .TWO"""
+    import time
+    now = time.time()
+    if _STOCK_MARKET_MAP_CACHE["map"] and (now - _STOCK_MARKET_MAP_CACHE["ts"]) < 3600:
+        return _STOCK_MARKET_MAP_CACHE["map"]
+    try:
+        from db_service import SessionLocal
+        from models import StockInfo
+        with SessionLocal() as db:
+            rows = db.query(StockInfo.code, StockInfo.market).all()
+            mp = {str(c).strip().upper(): str(m or "").strip() for c, m in rows}
+            if mp:
+                _STOCK_MARKET_MAP_CACHE["ts"] = now
+                _STOCK_MARKET_MAP_CACHE["map"] = mp
+                return mp
+    except Exception:
+        pass
+    return _STOCK_MARKET_MAP_CACHE["map"]
+
+
 def _normalize_symbol(symbol: str) -> str:
-    """將台股代號（包含數字及英文結尾，如00403A）轉為 Yahoo Finance 格式，其他保持原樣"""
+    """將台股代號（包含數字及英文結尾，如 00403A）依市場別轉為 Yahoo Finance 格式 (.TW / .TWO)，美股保持原樣"""
     s = symbol.strip().upper()
     if s.endswith('.TW') or s.endswith('.TWO'):
         return s
-    
+
     is_tw_stock = False
     if s.isdigit() and len(s) >= 4:
         is_tw_stock = True
     elif len(s) >= 4 and len(s) <= 6 and s[0].isdigit():
         is_tw_stock = True
-        
+
     if is_tw_stock:
+        market = _get_stock_market_map().get(s, "")
+        if "上櫃" in market or "OTC" in market.upper() or "TPEX" in market.upper():
+            return f"{s}.TWO"
         return f"{s}.TW"
     return s
 
@@ -4403,6 +4430,331 @@ def get_yahoo_taiwan_dividend_history(symbol: str) -> list:
         return []
 
 
+_ETF_ISSUER_WEBSITES = {
+    "元大": "https://www.yuantaetfs.com/",
+    "國泰": "https://www.cathaysite.com.tw/",
+    "群益": "https://www.capitalfund.com.tw/",
+    "富邦": "https://websys.fsit.com.tw/FubonETF/",
+    "凱基": "https://www.kgifund.com.tw/",
+    "復華": "https://www.fhtrust.com.tw/",
+    "統一": "https://www.ezmoney.com.tw/",
+    "中信": "https://www.ctbcinvestments.com.tw/",
+    "中國信託": "https://www.ctbcinvestments.com.tw/",
+    "永豐": "https://sitc.sinopac.com/",
+    "野村": "https://www.nomurafunds.com.tw/",
+    "兆豐": "https://www.megafunds.com.tw/",
+    "台新": "https://www.tsit.com.tw/",
+    "大華銀": "https://www.uobam.com.tw/",
+    "新光": "https://www.skit.com.tw/",
+    "保德信": "https://www.pgim.com.tw/",
+    "聯博": "https://www.abfunds.com.tw/",
+    "貝萊德": "https://www.blackrock.com/tw",
+    "第一金": "https://www.fsitc.com.tw/",
+    "街口": "https://www.jkoam.com/",
+    "期街口": "https://www.jkoam.com/",
+}
+
+
+def _normalize_website_url(raw_url: str) -> str:
+    if not raw_url:
+        return ""
+    u = str(raw_url).strip()
+    if not u or u in ("-", "－", "N/A", "無", "None"):
+        return ""
+    if not u.startswith(("http://", "https://")):
+        u = "https://" + u
+    return u
+
+
+def _get_tpex_company_profile_map() -> dict:
+    """24 小時快取上櫃公司基本資料（TPEx 官方 OpenAPI），補齊證交所 MCP 未涵蓋之上櫃公司官網與資本額"""
+    cache_key = "tpex_company_profile_map_v1"
+    cached = data_cache.get(cache_key)
+    if isinstance(cached, dict) and cached:
+        return cached
+
+    profile_map = {}
+    try:
+        import requests
+        r = requests.get("https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O", timeout=6)
+        if r.status_code == 200:
+            rows = r.json()
+            if isinstance(rows, list):
+                for row in rows:
+                    code = str(row.get("SecuritiesCompanyCode") or "").strip()
+                    if not code:
+                        continue
+                    profile_map[code] = {
+                        "full_name": str(row.get("CompanyName") or "").strip(),
+                        "short_name": str(row.get("CompanyAbbreviation") or "").strip(),
+                        "chairman": str(row.get("Chairman") or "").strip(),
+                        "ceo": str(row.get("GeneralManager") or "").strip(),
+                        "founded": str(row.get("DateOfIncorporation") or "").strip(),
+                        "listed_date": str(row.get("DateOfListing") or "").strip(),
+                        "address": str(row.get("Address") or "").strip(),
+                        "website": _normalize_website_url(row.get("WebAddress") or row.get("Website") or ""),
+                        "paid_in_capital": str(row.get("Paidin.Capital.NTDollars") or row.get("PaidInCapital") or "").strip(),
+                        "issued_shares": str(row.get("IssueShares") or row.get("IssuedCommonShares") or "").strip(),
+                    }
+        if profile_map:
+            data_cache.set(cache_key, profile_map, ttl=86400)
+    except Exception as e:
+        print(f"[TPEx OpenAPI] 載入上櫃公司基本資料失敗: {e}")
+    return profile_map
+
+
+def _parse_kv_text_lines(text: str) -> dict:
+    """解析證交所 MCP 回傳的 Key: Value 多行格式文字"""
+    parsed = {}
+    if not text or not isinstance(text, str):
+        return parsed
+    for line in text.splitlines():
+        line = line.strip()
+        if ":" in line:
+            k, v = line.split(":", 1)
+            k = k.strip()
+            v = v.strip()
+            if k and v and k not in parsed:
+                parsed[k] = v
+    return parsed
+
+
+def _parse_twse_mcp_valuation_text(text: str) -> dict:
+    """解析 get_stock_valuation_ratios / get_otc_valuation 回傳文字中的 P/E、P/B、殖利率、收盤價"""
+    out = {}
+    if not text or not isinstance(text, str):
+        return out
+    import re
+    m_pe = re.search(r"本益比[:：][ \t]*([\d,.]+)", text)
+    if m_pe:
+        try:
+            out["pe"] = float(m_pe.group(1).replace(",", ""))
+        except ValueError:
+            pass
+    m_pb = re.search(r"股價淨值比[:：][ \t]*([\d,.]+)", text)
+    if m_pb:
+        try:
+            out["pb"] = float(m_pb.group(1).replace(",", ""))
+        except ValueError:
+            pass
+    m_yd = re.search(r"殖利率[:：][ \t]*([\d,.]+)%", text)
+    if m_yd:
+        try:
+            out["dividend_yield"] = float(m_yd.group(1).replace(",", ""))
+        except ValueError:
+            pass
+    m_close = re.search(r"收盤價[:：][ \t]*([\d,.]+)", text)
+    if m_close:
+        try:
+            out["close"] = float(m_close.group(1).replace(",", ""))
+        except ValueError:
+            pass
+    return out
+
+
+def fetch_twse_mcp_company_bundle(pure_code: str, is_etf: bool = False, is_otc: bool = False) -> dict:
+    """
+    透過已串接的「台股證交所 MCP (TW-Stock-MCP-Server)」查詢官方基本資料、官網、估值與 ETF 資訊
+    - 上市個股：get_company_profile + get_stock_valuation_ratios
+    - 上櫃個股：get_otc_valuation + TPEx 官方基本資料補全
+    - ETF：get_etf_info + get_etf_daily_nav
+    結果快取 6 小時，徹底解決 Yahoo Finance 限流導致無官網與空白資料的問題。
+    """
+    cache_key = f"twse_mcp_company_bundle_{pure_code}"
+    cached = data_cache.get(cache_key)
+    if isinstance(cached, dict) and cached:
+        return cached
+
+    bundle = {}
+
+    async def _query_mcp():
+        res_map = {}
+        try:
+            if is_etf:
+                t_info = global_mcp_client.call_twse_tool("get_etf_info", {"code": pure_code})
+                t_nav = global_mcp_client.call_twse_tool("get_etf_daily_nav", {"code": pure_code})
+                etf_info_raw, etf_nav_raw = await asyncio.wait_for(
+                    asyncio.gather(t_info, t_nav, return_exceptions=True),
+                    timeout=10.0
+                )
+                res_map["etf_info"] = str(unwrap_mcp_result(etf_info_raw)) if not isinstance(etf_info_raw, Exception) else ""
+                res_map["etf_nav"] = str(unwrap_mcp_result(etf_nav_raw)) if not isinstance(etf_nav_raw, Exception) else ""
+            else:
+                val_tool = "get_otc_valuation" if is_otc else "get_stock_valuation_ratios"
+                tasks = [global_mcp_client.call_twse_tool(val_tool, {"stock_no": pure_code})]
+                if not is_otc:
+                    tasks.append(global_mcp_client.call_twse_tool("get_company_profile", {"code": pure_code}))
+                results = await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True),
+                    timeout=10.0
+                )
+                res_map["valuation"] = str(unwrap_mcp_result(results[0])) if not isinstance(results[0], Exception) else ""
+                if len(results) > 1:
+                    res_map["profile"] = str(unwrap_mcp_result(results[1])) if not isinstance(results[1], Exception) else ""
+        except Exception as e:
+            print(f"[TWSE MCP Bundle] 查詢 {pure_code} 失敗或逾時: {e}")
+        return res_map
+
+    raw_map = {}
+    try:
+        raw_map = run_async(_query_mcp()) or {}
+    except Exception as e:
+        print(f"[TWSE MCP Bundle] run_async({pure_code}) 失敗: {e}")
+
+    import re
+    if is_etf:
+        kv = _parse_kv_text_lines(raw_map.get("etf_info", ""))
+        nav_txt = raw_map.get("etf_nav", "")
+
+        manager = kv.get("經理公司", "")
+        fund_name = kv.get("基金中文名稱") or kv.get("基金名稱") or ""
+        index_name = kv.get("標的指數/追蹤指數名稱") or kv.get("追蹤指數") or ""
+        etf_cat = kv.get("分類") or kv.get("基金類型") or ""
+        div_freq = kv.get("配息") or ""
+        inception = kv.get("基金成立日期") or kv.get("成立日期") or ""
+
+        # 從 get_etf_daily_nav 解析基金規模與淨值
+        aum_twd = 0
+        m_aum = re.search(r"規模約\s*([\d,.]+)\s*億元", nav_txt)
+        if m_aum:
+            try:
+                aum_twd = int(float(m_aum.group(1).replace(",", "")) * 1e8)
+            except ValueError:
+                pass
+        nav_val = None
+        m_nav = re.search(r"預估淨值\s*([\d,.]+)", nav_txt)
+        if m_nav:
+            try:
+                nav_val = float(m_nav.group(1).replace(",", ""))
+            except ValueError:
+                pass
+        m_mkt = re.search(r"市價\s*([\d,.]+)", nav_txt)
+        if m_mkt:
+            try:
+                bundle["close"] = float(m_mkt.group(1).replace(",", ""))
+            except ValueError:
+                pass
+
+        # 對應投信官方網站
+        website = ""
+        for kw, url in _ETF_ISSUER_WEBSITES.items():
+            if kw in manager or kw in fund_name:
+                website = url
+                break
+
+        if aum_twd > 0:
+            bundle["market_cap"] = aum_twd
+        if website:
+            bundle["website"] = website
+        if etf_cat:
+            bundle["industry"] = etf_cat
+
+        # 組合完整繁體中文 ETF 簡介
+        desc_parts = []
+        if fund_name:
+            desc_parts.append(f"{fund_name}（代號：{pure_code}）")
+        if manager:
+            desc_parts.append(f"由{manager}發行管理")
+        if inception:
+            desc_parts.append(f"成立於 {inception}")
+        if etf_cat:
+            desc_parts.append(f"類型為{etf_cat}")
+        if index_name and index_name not in ("不適用", "-"):
+            desc_parts.append(f"追蹤標的為「{index_name}」")
+        if div_freq:
+            desc_parts.append(f"配息機制：{div_freq}")
+        if aum_twd > 0:
+            desc_parts.append(f"目前基金規模約 {aum_twd / 1e8:,.1f} 億元")
+        if nav_val:
+            desc_parts.append(f"最新參考淨值約 {nav_val:.2f} 元")
+        if desc_parts:
+            bundle["description"] = "，".join(desc_parts) + "。（資料來源：證交所 MCP）"
+    else:
+        # 解析上市／上櫃估值（P/E、P/B、殖利率、收盤價）
+        val_parsed = _parse_twse_mcp_valuation_text(raw_map.get("valuation", ""))
+        bundle.update(val_parsed)
+
+        # 解析上市公司基本資料（get_company_profile）
+        prof_txt = raw_map.get("profile", "")
+        kv = _parse_kv_text_lines(prof_txt) if (prof_txt and "查無" not in prof_txt) else {}
+
+        full_name = kv.get("公司名稱", "")
+        chairman = kv.get("董事長", "")
+        ceo = kv.get("總經理", "")
+        founded = kv.get("成立日期", "")
+        listed_date = kv.get("上市日期", "")
+        address = kv.get("住址", "")
+        website = _normalize_website_url(kv.get("網址", ""))
+        paid_in_cap_str = kv.get("實收資本額", "")
+        issued_shares_str = kv.get("已發行普通股數或TDR原股發行股數", "")
+
+        # 若為上櫃公司或 get_company_profile 未查到，從 TPEx OpenAPI 補全
+        if not website and not full_name:
+            tpex_item = _get_tpex_company_profile_map().get(pure_code, {})
+            if tpex_item:
+                full_name = tpex_item.get("full_name", "")
+                chairman = tpex_item.get("chairman", "")
+                ceo = tpex_item.get("ceo", "")
+                founded = tpex_item.get("founded", "")
+                listed_date = tpex_item.get("listed_date", "")
+                address = tpex_item.get("address", "")
+                website = tpex_item.get("website", "")
+                paid_in_cap_str = tpex_item.get("paid_in_capital", "")
+                issued_shares_str = tpex_item.get("issued_shares", "")
+
+        if website:
+            bundle["website"] = website
+        if full_name:
+            bundle["full_name"] = full_name
+
+        # 發行股數（用來乘上最新股價計算精準市值）
+        issued_shares = 0
+        if issued_shares_str:
+            try:
+                issued_shares = int(float(issued_shares_str.replace(",", "")))
+            except ValueError:
+                pass
+        if issued_shares == 0 and paid_in_cap_str:
+            try:
+                # 若缺發行股數，以實收資本額 / 面額 10 元估算
+                issued_shares = int(float(paid_in_cap_str.replace(",", "")) / 10.0)
+            except ValueError:
+                pass
+        if issued_shares > 0:
+            bundle["issued_shares"] = issued_shares
+
+        # 組合繁體中文官方公司簡介
+        if full_name:
+            def _fmt_ymd(d):
+                d = str(d).strip()
+                if len(d) == 8 and d.isdigit():
+                    return f"{d[:4]}-{d[4:6]}-{d[6:8]}"
+                return d
+
+            desc_parts = [f"{full_name}（代號：{pure_code}）"]
+            if founded:
+                desc_parts.append(f"成立於 {_fmt_ymd(founded)}")
+            if listed_date:
+                mkt_word = "上櫃" if is_otc else "上市"
+                desc_parts.append(f"於 {_fmt_ymd(listed_date)} {mkt_word}掛牌")
+            if chairman:
+                desc_parts.append(f"董事長為{chairman}")
+            if paid_in_cap_str:
+                try:
+                    cap_yi = float(paid_in_cap_str.replace(",", "")) / 1e8
+                    if cap_yi > 0:
+                        desc_parts.append(f"實收資本額約 {cap_yi:,.1f} 億元")
+                except ValueError:
+                    pass
+            if address:
+                desc_parts.append(f"公司位於{address}")
+            bundle["description"] = "，".join(desc_parts) + "。（資料來源：證交所 MCP）"
+
+    if bundle:
+        data_cache.set(cache_key, bundle, ttl=21600)  # 快取 6 小時
+    return bundle
+
+
 @app.route('/api/ticker/<symbol>', methods=['GET'])
 def api_get_ticker_info(symbol):
     """取得股票完整資訊（台股 + 美股）"""
@@ -4445,7 +4797,7 @@ def api_get_ticker_info(symbol):
                 print(f"Fallback history fetch failed for {symbol}: {hist_err}")
 
         # 如果 yfinance 因限流或無資料導致價格仍為 0，嘗試自本地資料庫讀取最新價格與均價
-        pure_code_tmp = symbol.replace('.TW', '').replace('.TWO', '')
+        pure_code_tmp = symbol.replace('.TWO', '').replace('.TW', '')
         if current_price == 0:
             try:
                 from db_service import SessionLocal
@@ -4470,20 +4822,36 @@ def api_get_ticker_info(symbol):
 
         # 判斷是否為台股與 ETF
         is_tw = symbol.endswith('.TW') or symbol.endswith('.TWO')
-        pure_code = symbol.replace('.TW', '').replace('.TWO', '')
+        pure_code = symbol.replace('.TWO', '').replace('.TW', '')
         
-        # 優先自資料庫取得標準中文名稱與產業
+        # 優先自資料庫取得標準中文名稱、市場別與中文產業別
         db_name = None
         db_market = None
         db_industry = None
         try:
-            from db_service import get_stock_name
-            db_name = get_stock_name(pure_code)
+            from db_service import SessionLocal
+            from models import StockInfo
+            with SessionLocal() as db:
+                row_info = db.query(StockInfo.name, StockInfo.market, StockInfo.industry).filter(StockInfo.code == pure_code).first()
+                if row_info:
+                    db_name, db_market, db_industry = row_info[0], row_info[1], row_info[2]
         except Exception:
-            pass
+            try:
+                from db_service import get_stock_name
+                db_name = get_stock_name(pure_code)
+            except Exception:
+                pass
 
         quote_type = (info.get('quoteType') or '').upper()
         is_etf = quote_type == 'ETF' or pure_code.startswith('00') or (db_name and 'ETF' in db_name)
+        is_otc = symbol.endswith('.TWO') or (db_market and ('上櫃' in str(db_market) or 'OTC' in str(db_market).upper() or 'TPEX' in str(db_market).upper()))
+
+        # 🏛️ 透過台股證交所 MCP（TW-Stock-MCP-Server）補齊官方基本資料、官網、估值與 ETF 規模
+        mcp_bundle = {}
+        if is_tw:
+            mcp_bundle = fetch_twse_mcp_company_bundle(pure_code, is_etf=is_etf, is_otc=is_otc)
+            if current_price == 0 and mcp_bundle.get('close'):
+                current_price = float(mcp_bundle['close'])
 
         # 解析除息日期 (yfinance 回傳的可能是 Unix 時間戳記，或是 datetime/字串)
         ex_dividend_date = info.get('exDividendDate')
@@ -4590,28 +4958,51 @@ def api_get_ticker_info(symbol):
                 except Exception as db_ma_err:
                     print(f"[{symbol}] 本地資料庫均線計算失敗: {db_ma_err}")
 
-        # 市值 / 基金規模補全
+        # 市值 / 基金規模補全（優先 Yahoo，缺失時以證交所 MCP 發行股數 × 股價 或 ETF 規模精準計算）
         market_cap = info.get('marketCap') or info.get('totalAssets') or info.get('netAssets') or 0
+        if not market_cap and mcp_bundle:
+            if mcp_bundle.get('market_cap'):
+                market_cap = int(mcp_bundle['market_cap'])
+            elif mcp_bundle.get('issued_shares') and current_price > 0:
+                market_cap = int(mcp_bundle['issued_shares'] * current_price)
 
-        # Beta 係數補全
+        # 估值指標補全（優先採用證交所 MCP 官方 P/E、P/B、殖利率，Yahoo 作為備援）
+        pe_val = mcp_bundle.get('pe') if mcp_bundle.get('pe') is not None else info.get('trailingPE')
+        pb_val = mcp_bundle.get('pb') if mcp_bundle.get('pb') is not None else info.get('priceToBook')
+        if (not dividend_yield or dividend_yield == 0) and mcp_bundle.get('dividend_yield') is not None:
+            dividend_yield = round(float(mcp_bundle['dividend_yield']), 2)
+
+        # Beta 係數補全（Yahoo 缺失時由 CAPM 超額報酬回歸自算）
         beta_val = info.get('beta') or info.get('beta3Year')
+        if beta_val is None and is_tw and not is_etf:
+            try:
+                from beta_calculator import BetaCalculator
+                beta_val = BetaCalculator(period="1y").calculate_beta(symbol)
+            except Exception:
+                pass
 
-        # 名稱與產業標籤整合
+        # 名稱與產業標籤整合（優先採用本地中文產業別，避免英文或 N/A）
         comp_name = db_name or info.get('longName') or info.get('shortName') or pure_code
-        industry = info.get('industry')
+        industry = db_industry or mcp_bundle.get('industry') or info.get('industry')
         sector = info.get('sector')
         if is_etf:
             if not industry or industry == 'N/A':
-                industry = '指數股票型基金 (ETF)'
+                industry = mcp_bundle.get('industry') or '指數股票型基金 (ETF)'
             if not sector or sector == 'N/A':
                 sector = 'ETF / 共同基金'
         else:
             if not industry: industry = 'N/A'
             if not sector: sector = 'N/A'
 
-        # 官方網站與簡介補全
-        website = info.get('website') or 'N/A'
-        description = info.get('longBusinessSummary')
+        # 官方網站與簡介補全（優先採用證交所 MCP 官方網址，確保不因 Yahoo 限流而空白）
+        website = mcp_bundle.get('website') or _normalize_website_url(info.get('website') or '') or 'N/A'
+        if website == 'N/A' and is_etf:
+            issuer_hint = f"{comp_name} {info.get('fundFamily') or ''}"
+            for kw, url in _ETF_ISSUER_WEBSITES.items():
+                if kw in issuer_hint:
+                    website = url
+                    break
+        description = mcp_bundle.get('description') or info.get('longBusinessSummary')
         if not description or description == 'N/A':
             if is_etf:
                 fund_fam = info.get('fundFamily') or ''
@@ -4619,7 +5010,8 @@ def api_get_ticker_info(symbol):
                 nav_txt = f'，最新淨值參考約 {info.get("navPrice")} 元' if info.get("navPrice") else ''
                 description = f'{comp_name}（代號：{pure_code}）為台灣掛牌之指數股票型證券投資信託基金 (ETF){fam_txt}{nav_txt}。主要透過追蹤特定指數績效或主動式投資策略，提供投資人參與市場趨勢與資產配置工具。'
             else:
-                description = f'{comp_name}（代號：{pure_code}）為台灣上市公司，提供相關產業之核心產品與服務。'
+                ind_txt = f'，隸屬{industry}' if industry and industry != 'N/A' else ''
+                description = f'{comp_name}（代號：{pure_code}）為台灣掛牌公司{ind_txt}，提供相關產業之核心產品與服務。'
 
         result = {
             'symbol': info.get('symbol', symbol),
@@ -4641,9 +5033,9 @@ def api_get_ticker_info(symbol):
             },
             'valuation': {
                 'marketCap': market_cap,
-                'trailingPE': round(info.get('trailingPE', 0), 2) if info.get('trailingPE') else 'N/A',
+                'trailingPE': round(float(pe_val), 2) if pe_val else 'N/A',
                 'forwardPE': round(info.get('forwardPE', 0), 2) if info.get('forwardPE') else 'N/A',
-                'priceToBook': round(info.get('priceToBook', 0), 2) if info.get('priceToBook') else 'N/A',
+                'priceToBook': round(float(pb_val), 2) if pb_val else 'N/A',
                 'pegRatio': round(info.get('pegRatio', 0), 2) if info.get('pegRatio') else 'N/A',
             },
             'trading': {
@@ -4665,7 +5057,9 @@ def api_get_ticker_info(symbol):
                 'twoHundredDayAverage': round(ma200, 4) if ma200 and ma200 != 'N/A' else 'N/A',
             },
         }
-        data_cache.set(cache_key, result, ttl=300)
+        # 條件式快取：資料完整才快取 10 分鐘；若仍缺少價格或官網僅短快取 30 秒以便自動重試補全
+        cache_ttl = 600 if (current_price > 0 and (website != 'N/A' or not is_tw)) else 30
+        data_cache.set(cache_key, result, ttl=cache_ttl)
         return jsonify(result)
     except Exception as e:
         traceback.print_exc()
@@ -4676,7 +5070,7 @@ def api_get_ticker_info(symbol):
 def api_get_ticker_news(symbol):
     """取得個股新聞"""
     try:
-        code = symbol.replace('.TW', '').replace('.TWO', '')
+        code = symbol.replace('.TWO', '').replace('.TW', '')
         domestic_news = fetch_domestic_news_for_stock(code)
         
         news_list = []
@@ -4719,7 +5113,7 @@ def api_get_ticker_history(symbol):
         if interval in ['1d', '1wk', '1mo', '1y', '1Y', 'year']:
             try:
                 from db_service import get_price_history
-                pure_symbol = symbol.replace('.TW', '').replace('.TWO', '')
+                pure_symbol = symbol.replace('.TWO', '').replace('.TW', '')
                 db_data = get_price_history(pure_symbol)
                 
                 if db_data and len(db_data.get('dates', [])) > 0:
@@ -4883,7 +5277,7 @@ def api_stock_trend_analysis(symbol):
     4. 具備自動降級機制，LLM 異常時自動依量化指標產出專業分析，保證 100% 穩定輸出。
     """
     t0 = time.time()
-    code = symbol.replace('.TW', '').replace('.TWO', '').strip().upper()
+    code = symbol.replace('.TWO', '').replace('.TW', '').strip().upper()
     now = time.time()
 
     # 1. 檢查快取

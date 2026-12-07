@@ -250,16 +250,24 @@ class MultiMCPClient:
                 return self._extract_tool_result(result)
 
     async def _call_twse_tool(self, tool_name: str, tool_args: Dict[str, Any]) -> Any:
+        urls = self._twse_urls()
         session = self._sessions.get("twse")
-        if not session:
-            # Fallback to one-off if not connected
-            urls = self._twse_urls()
-            if not urls: raise MCPClientError("TWSE_MCP_URL 未設定")
-            return await self._call_twse_tool_once(urls[0], tool_name, tool_args)
-        
-        print(f"[TWSE MCP] [Persistent] tool => {tool_name}")
-        result = await session.call_tool(tool_name, tool_args)
-        return self._extract_tool_result(result)
+        if session:
+            try:
+                print(f"[TWSE MCP] [Persistent] tool => {tool_name}")
+                result = await session.call_tool(tool_name, tool_args)
+                return self._extract_tool_result(result)
+            except Exception as e:
+                print(f"[TWSE MCP] Persistent session failed for {tool_name}, falling back to one-off: {e}")
+                self._sessions.pop("twse", None)
+
+        if not urls:
+            raise MCPClientError("TWSE_MCP_URL 未設定")
+        return await self._call_twse_tool_once(urls[0], tool_name, tool_args)
+
+    async def call_twse_tool(self, tool_name: str, tool_args: Dict[str, Any]) -> Any:
+        """公開介面：直接呼叫任一台股證交所 MCP 工具（優先持久化連線，自動容錯切換單次連線）"""
+        return await self._call_twse_tool(tool_name, tool_args)
 
     async def call_talib_tool(self, logical_name: str, tool_args: Dict[str, Any]) -> Any:
         """
