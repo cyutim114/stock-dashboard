@@ -2281,42 +2281,58 @@ def _build_user_personal_context(user_id, stock_index: dict, include_watchlist_c
         else:
             lines.append("【用戶個人風險屬性】：尚未完成風險屬性評估問卷（可於適當時機溫和提醒前往「智慧選股」完成測驗）。")
 
-        # 蒐集所有自選清單不重複代號（最多取前 12 檔避免 Prompt 過長）
-        wl_codes = []
+        # 依各個自選清單名稱分組蒐集標的（保留清單分類結構，不混在一起）
+        grouped_watchlists = []
+        unique_wl_codes = []
         try:
             wls = get_user_watchlists(user_id) or []
             if wls:
                 for wl in wls:
+                    wl_name = str(wl.get("name") or "預設自選清單").strip()
+                    codes_in_wl = []
                     for c in (get_watchlist(user_id, watchlist_id=wl["id"]) or []):
                         cc = str(c).strip().upper().replace(".TWO", "").replace(".TW", "")
-                        if cc and cc not in wl_codes:
-                            wl_codes.append(cc)
+                        if cc and cc not in codes_in_wl:
+                            codes_in_wl.append(cc)
+                            if cc not in unique_wl_codes and len(unique_wl_codes) < 24:
+                                unique_wl_codes.append(cc)
+                    grouped_watchlists.append({"name": wl_name, "codes": codes_in_wl})
             else:
+                codes_default = []
                 for c in (get_watchlist(user_id) or []):
                     cc = str(c).strip().upper().replace(".TWO", "").replace(".TW", "")
-                    if cc and cc not in wl_codes:
-                        wl_codes.append(cc)
+                    if cc and cc not in codes_default:
+                        codes_default.append(cc)
+                        if cc not in unique_wl_codes and len(unique_wl_codes) < 24:
+                            unique_wl_codes.append(cc)
+                if codes_default:
+                    grouped_watchlists.append({"name": "預設自選清單", "codes": codes_default})
         except Exception:
             pass
 
-        wl_codes = wl_codes[:12]
-        if not wl_codes:
+        if not unique_wl_codes:
             lines.append("【用戶自選清單】：目前尚未加入任何自選股。")
         elif not include_watchlist_checkup:
-            wl_names = [f"{(code_to_info.get(c, {}).get('name') or c)}({c})" for c in wl_codes]
-            lines.append(f"【用戶自選清單（共 {len(wl_codes)} 檔）】：{'、'.join(wl_names)}")
+            group_summaries = []
+            for grp in grouped_watchlists:
+                if grp["codes"]:
+                    nm_list = "、".join([f"{(code_to_info.get(c, {}).get('name') or c)}({c})" for c in grp["codes"][:10]])
+                    group_summaries.append(f"清單「{grp['name']}」({len(grp['codes'])}檔)：{nm_list}")
+                else:
+                    group_summaries.append(f"清單「{grp['name']}」(0檔)：目前為空")
+            lines.append("【用戶自選清單（依清單分類）】：\n" + "\n".join(group_summaries))
         else:
-            # 單次批次 SQL 撈取近 90 天日線，快速計算每檔最新價、漲跌幅、月線位置、RSI 與 Beta
+            # 單次批次 SQL 撈取近 160 天日線，一次算完所有清單內不重複標的之價位、月線、RSI 與 Beta
             from models import DailyPrice
             from db_service import SessionLocal
             from datetime import datetime, timedelta
             cutoff = (datetime.now() - timedelta(days=160)).date()
-            by_code = {c: [] for c in wl_codes}
+            by_code = {c: [] for c in unique_wl_codes}
             with SessionLocal() as db:
                 rows = db.query(
                     DailyPrice.code, DailyPrice.date, DailyPrice.close
                 ).filter(
-                    DailyPrice.code.in_(wl_codes),
+                    DailyPrice.code.in_(unique_wl_codes),
                     DailyPrice.date >= cutoff,
                     DailyPrice.close.isnot(None),
                 ).order_by(DailyPrice.code.asc(), DailyPrice.date.asc()).all()
@@ -2324,13 +2340,13 @@ def _build_user_personal_context(user_id, stock_index: dict, include_watchlist_c
                     if c in by_code:
                         by_code[c].append((d, float(cl)))
 
-            check_rows = []
             _, low_b, high_b = _risk_profile_beta_range(user_profile["profile"]) if (user_profile and user_profile.get("profile")) else ("", -99.0, 99.0)
-            for c in wl_codes:
+            stock_metrics_text = {}
+            for c in unique_wl_codes:
                 nm = code_to_info.get(c, {}).get("name") or c
                 pts = by_code.get(c) or []
                 if not pts:
-                    check_rows.append(f"  - {nm}({c})：暫無近期資料庫行情")
+                    stock_metrics_text[c] = f"  - {nm}({c})：暫無近期資料庫行情"
                     continue
                 closes = pd.Series([p[1] for p in pts], index=[p[0] for p in pts])
                 last_p = float(closes.iloc[-1])
@@ -2348,10 +2364,20 @@ def _build_user_personal_context(user_id, stock_index: dict, include_watchlist_c
                 if beta_v is not None:
                     flag = "（超出風險區間偏波動）" if (user_profile and beta_v > high_b) else ("（偏防禦）" if (user_profile and beta_v < low_b) else "（符合風險屬性）" if user_profile else "")
                     beta_txt = f"、Beta={beta_v:.2f}{flag}"
-                check_rows.append(
+                stock_metrics_text[c] = (
                     f"  - {nm}({c})：收 {last_p:.2f}（{pct:+.2f}%），{ma_status}{rsi_txt}{beta_txt}"
                 )
-            lines.append(f"【用戶自選股即時健檢數據（共 {len(wl_codes)} 檔）】：\n" + "\n".join(check_rows))
+
+            group_blocks = []
+            for grp in grouped_watchlists:
+                g_name = grp["name"]
+                g_codes = grp["codes"]
+                if not g_codes:
+                    group_blocks.append(f"▶ 清單「{g_name}」（0 檔）：目前為空")
+                else:
+                    item_lines = [stock_metrics_text.get(c, f"  - {c}：暫無行情") for c in g_codes[:12]]
+                    group_blocks.append(f"▶ 清單「{g_name}」（共 {len(g_codes)} 檔）：\n" + "\n".join(item_lines))
+            lines.append(f"【用戶自選股分清單即時健檢數據（共 {len(grouped_watchlists)} 個清單）】：\n" + "\n\n".join(group_blocks))
     except Exception as e:
         print(f"[AI UserContext] 讀取個人資訊失敗: {e}")
 
@@ -2394,7 +2420,12 @@ def api_assistant_chat():
             "   • 籌碼消息：（法人動向或焦點新聞，限 1 短句）\n"
             "   • 風險適配：（Beta 與用戶風險屬性比對提醒，限 1 短句）\n\n"
             "   （客觀數據參考，非買賣建議）\n"
-            "   若是多檔比較，維持每重點 1 短句；若是自選股健檢且標的超過 4 檔，請直接歸納為「• 偏強（站上月線）」「• 偏弱需留意（跌破月線）」「• 風險適配提醒」共 3 行短句總結，不要逐檔重複流水帳，確保一眼掃過就看懂。\n"
+            "   若是多檔比較，維持每重點 1 短句；若是「自選股健檢」，務必依照用戶的各個自選清單名稱分開區塊分析（嚴禁把不同清單的股票混在一起！），格式如下：\n"
+            "   【清單名稱】\n"
+            "   • 偏強（站上月線）：（列出該清單站上月線的股名，限 1 短句）\n"
+            "   • 偏弱留意（跌破月線）：（列出該清單跌破月線的股名，限 1 短句）\n"
+            "   • 風險適配：（該清單整體與用戶風險屬性的吻合／提醒，限 1 短句）\n"
+            "   清單與清單之間請留一行空行（空清單直接略過或一行帶過）；若用戶只點名其中一個清單，則僅分析該清單即可。\n"
             "4. 【白話投資觀念教學】：遇到術語或觀念問題（如本益比陷阱、KD 鈍化、ETF 差異），請用「1 句白話結論 ＋ 最多 3 點超短句重點 ＋ 1 句新手觀察口訣」回答（約 120～170 字），不硬扯開盤價。\n"
             "5. 【精簡延伸追問】：股市分析結尾附上「想接著看嗎？」並給 2 個 12 字以內的超短追問選項（純系統操作問答或婉拒閒聊時免附）。\n"
             "6. 【客觀合規與零虛構】：所有數據必須嚴格依據系統提供的真實即時資料，缺漏請如實簡短說明，嚴禁編造數字；不得下達「保證上漲、立刻買進/賣出」指令。\n"
