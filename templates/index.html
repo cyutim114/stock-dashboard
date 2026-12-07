@@ -12838,7 +12838,16 @@
                 const isWatched = typeof analysisWatchlistSet !== 'undefined' && analysisWatchlistSet.has(stock.code);
                 const card = document.createElement('div');
                 card.className = 'flex flex-col justify-between p-3 sm:p-3.5 rounded-xl border border-gray-200/90 bg-gray-50/80 hover:bg-white hover:border-indigo-400 hover:shadow-md transition group text-left cursor-pointer';
-                card.setAttribute('onclick', `if(typeof navigateToAnalysis==='function') navigateToAnalysis('${stock.code}')`);
+                card.onclick = () => {
+                    navigateTo('analysis');
+                    analysisShowDetail(stock.code);
+                };
+                card.onmouseenter = () => {
+                    if (typeof analysisPrefetchTicker === 'function') analysisPrefetchTicker(stock.code);
+                };
+                card.onmouseleave = () => {
+                    if (typeof analysisCancelPrefetch === 'function') analysisCancelPrefetch();
+                };
                 card.innerHTML = `
                 <div>
                     <div class="flex justify-between items-center mb-1">
@@ -13010,6 +13019,12 @@
                         card.onclick = () => {
                             navigateTo('analysis');
                             analysisShowDetail(stock.code);
+                        };
+                        card.onmouseenter = () => {
+                            if (typeof analysisPrefetchTicker === 'function') analysisPrefetchTicker(stock.code);
+                        };
+                        card.onmouseleave = () => {
+                            if (typeof analysisCancelPrefetch === 'function') analysisCancelPrefetch();
                         };
                         card.innerHTML = `
                         <div>
