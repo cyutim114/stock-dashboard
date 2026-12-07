@@ -8485,7 +8485,7 @@
                     onerror="this.src='/static/images/股咕顧.jpg'">
                 <div class="text-start">
                     <h6 class="mb-0 fw-bold text-white">股Friend AI智慧助理 (小藍)</h6>
-                    <span class="text-white-50" style="font-size: 0.72rem;">股市投資分析與系統導覽顧問</span>
+                    <span class="text-white-50" style="font-size: 0.72rem;">個人化四面向股市分析與導覽顧問</span>
                 </div>
             </div>
             <div class="d-flex align-items-center gap-2">
@@ -8501,10 +8501,10 @@
         <div class="ai-chat-body" id="ai-chat-messages">
             <div class="ai-message system">
                 <div class="message-content">
-                    您好！我是您的 <strong>股Friend AI智慧助理</strong> (小藍)。我可以為您解讀股市行情、技術指標、K線型態，也能協助您熟悉本系統的各項強大功能喔！📈
+                    您好！我是您的 <strong>股Friend 個人化 AI 分析師</strong> (小藍)。我會結合即時技術面、證交所估值、三大法人籌碼、個股新聞，以及您的<strong>風險屬性與自選清單</strong>提供專屬解讀，也能隨時為您解答股市觀念與系統操作喔！📈
                     <div class="text-muted mt-1"
                         style="font-size: 0.75rem; border-top: 1px dashed #cbd5e0; padding-top: 4px;">💡
-                        提示：點擊下方快捷按鈕，或隨時詢問我系統各項功能的操作方式！</div>
+                        提示：直接輸入股名／代號（如「台積電現在適合我嗎？」）、瀏覽個股時問「這支怎麼看」，或點擊下方快捷鍵！</div>
                 </div>
             </div>
         </div>
@@ -8554,6 +8554,16 @@
                         class="btn btn-sm px-2 py-1.5 text-[11px] font-bold rounded-xl bg-indigo-50 text-indigo-800 hover:bg-indigo-100 hover:border-indigo-300 border border-indigo-200/90 transition shadow-4xs cursor-pointer d-flex align-items-center gap-1.5 text-start w-100">
                         <span class="shrink-0" style="font-size: 13px;">🔥</span>
                         <span style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">近期熱門推薦選股</span>
+                    </button>
+                    <button type="button" onclick="askQuickQuestion('幫我健檢一下我的自選股今天表現')"
+                        class="btn btn-sm px-2 py-1.5 text-[11px] font-bold rounded-xl bg-teal-50 text-teal-800 hover:bg-teal-100 hover:border-teal-300 border border-teal-200/90 transition shadow-4xs cursor-pointer d-flex align-items-center gap-1.5 text-start w-100">
+                        <span class="shrink-0" style="font-size: 13px;">📊</span>
+                        <span style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">健檢我的自選股</span>
+                    </button>
+                    <button type="button" onclick="askQuickQuestion('台積電現在適合我的風險屬性嗎？請從四面向幫我分析')"
+                        class="btn btn-sm px-2 py-1.5 text-[11px] font-bold rounded-xl bg-rose-50 text-rose-800 hover:bg-rose-100 hover:border-rose-300 border border-rose-200/90 transition shadow-4xs cursor-pointer d-flex align-items-center gap-1.5 text-start w-100">
+                        <span class="shrink-0" style="font-size: 13px;">🧭</span>
+                        <span style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">四面向風險健檢範例</span>
                     </button>
                 </div>
             </div>
@@ -9568,13 +9578,26 @@
             scrollAIChatToBottom();
 
             try {
+                // 若使用者目前停留在特定個股詳情頁，自動把該代號帶給 AI（讓問「這支適合我嗎」可直接命中）
+                let activeDetailSymbol = '';
+                try {
+                    const detailPanelEl = document.getElementById('analysis-detail-panel');
+                    const analysisViewEl = document.getElementById('view-analysis');
+                    if (detailPanelEl && !detailPanelEl.classList.contains('hidden') &&
+                        (!analysisViewEl || !analysisViewEl.classList.contains('hidden')) &&
+                        typeof analysisCurrentSymbol !== 'undefined' && analysisCurrentSymbol) {
+                        activeDetailSymbol = String(analysisCurrentSymbol).trim();
+                    }
+                } catch (e) { }
+
                 const resp = await fetch('/api/assistant/chat', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
                         message: messageText,
                         image: imageBase64ToSend || '',
-                        history: aiChatHistory
+                        history: aiChatHistory,
+                        current_symbol: activeDetailSymbol
                     })
                 });
 
@@ -9588,11 +9611,12 @@
                     appendAssistantError(data.error);
                 } else {
                     let answer = data.answer || '抱歉，我無法理解此問題。';
-                    // 前端雙重保險：徹底過濾任何 <think> 標籤與內部思考文字、星號符號
+                    // 前端雙重保險：徹底過濾任何 <think> 標籤與內部思考文字、星號與井字號標題符號
                     answer = answer.replace(/<think>[\s\S]*?<\/think>/gi, '')
                         .replace(/<think>[\s\S]*/gi, '')
                         .replace(/<\/?think>/gi, '')
                         .replace(/\*{1,3}/g, '')
+                        .replace(/^#{1,6}\s*/gm, '')
                         .trim();
                     if (!answer) answer = '抱歉，請重新提問。';
 

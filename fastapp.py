@@ -198,6 +198,7 @@ def start_background_loop():
         try:
             time.sleep(1.5)
             _get_stock_market_map()
+            _get_stock_name_code_index()
             import concurrent.futures as _cf
             with _cf.ThreadPoolExecutor(max_workers=3) as _ex:
                 f1 = _ex.submit(_get_twse_company_profile_map)
@@ -1771,6 +1772,592 @@ def api_chat():
         return jsonify({"error": f"AI 對話失敗：{type(e).__name__}: {e}"}), 500
 
 
+_STOCK_NAME_STOPWORDS = {
+    "台灣", "中國", "中華", "大盤", "股市", "台股", "美股", "個股", "基金", "指數",
+    "電子", "金融", "科技", "今天", "今日", "今年", "目前", "現在", "分析", "推薦",
+    "新聞", "自選", "清單", "風險", "評估", "指標", "技術", "基本", "籌碼", "新聞",
+    "高股息", "半導體", "投資", "買賣", "價格", "均線", "大漲", "大跌", "突破",
+}
+
+_STOCK_COMMON_ALIASES = {
+    "護國神山": "2330",
+    "台積": "2330",
+    "發哥": "2454",
+    "海公公": "2317",
+    "公公": "2317",
+    "長榮海": "2603",
+    "聯發": "2454",
+}
+
+
+def _get_stock_name_code_index() -> dict:
+    """快取全台股代號與名稱對照索引（1 小時 TTL），供 AI 助理毫秒級辨識對話中的股票"""
+    cache_key = "ai_stock_name_code_index_v1"
+    cached = data_cache.get(cache_key)
+    if isinstance(cached, dict) and cached.get("code_to_info"):
+        return cached
+
+    code_to_info = {}
+    name_pairs = []
+    try:
+        from models import StockInfo
+        from db_service import SessionLocal
+        with SessionLocal() as db:
+            rows = db.query(StockInfo.code, StockInfo.name, StockInfo.market, StockInfo.industry).all()
+            for code, name, market, industry in rows:
+                c = str(code or "").strip().upper()
+                n = str(name or "").strip()
+                if not c:
+                    continue
+                code_to_info[c] = {
+                    "code": c,
+                    "name": n or c,
+                    "market": str(market or "").strip(),
+                    "industry": str(industry or "").strip(),
+                }
+                if n and len(n) >= 2 and n not in _STOCK_NAME_STOPWORDS:
+                    name_pairs.append((n, c))
+        # 由長到短排序，避免短名稱誤截長名稱（如「元大台灣50」優先於短字串）
+        name_pairs.sort(key=lambda x: len(x[0]), reverse=True)
+    except Exception as e:
+        print(f"[AI Index] 載入股票名稱索引失敗: {e}")
+
+    result = {"code_to_info": code_to_info, "name_pairs": name_pairs}
+    if code_to_info:
+        data_cache.set(cache_key, result, ttl=3600)
+    return result
+
+
+def _extract_mentioned_stock_codes(
+    user_message: str,
+    chat_history: list,
+    current_symbol: str,
+    stock_index: dict,
+    max_codes: int = 3,
+) -> list[str]:
+    """從使用者訊息、當前瀏覽個股與最近對話中安全萃取出最多 3 檔有效台股代號"""
+    code_to_info = stock_index.get("code_to_info") or {}
+    name_pairs = stock_index.get("name_pairs") or []
+    found = []
+
+    def _add(c: str):
+        c = str(c or "").strip().upper().replace(".TWO", "").replace(".TW", "")
+        if c and c in code_to_info and c not in found:
+            found.append(c)
+
+    def _scan_text(text: str):
+        if not text:
+            return
+        # 1. 優先比對股票/ETF 代號（嚴格驗證必須存在於 StockInfo，避免把年份 2026 當成股票；支援 0050/0056 等 4 碼 ETF 及 00878/00679B 等 5~6 碼 ETF）
+        for m in re.finditer(r"(?<![0-9A-Za-z])(00\d{2,4}[A-Za-z]?|[1-9]\d{3})(?![0-9A-Za-z])", text):
+            _add(m.group(1))
+            if len(found) >= max_codes:
+                return
+        # 2. 比對常見暱稱與中文股名（長名優先，命中後遮罩避免重複子字串）
+        masked = text
+        for alias, c in sorted(_STOCK_COMMON_ALIASES.items(), key=lambda x: len(x[0]), reverse=True):
+            if alias in masked:
+                _add(c)
+                masked = masked.replace(alias, " ")
+                if len(found) >= max_codes:
+                    return
+        for name, c in name_pairs:
+            if name in masked:
+                _add(c)
+                masked = masked.replace(name, " ")
+                if len(found) >= max_codes:
+                    return
+
+    _scan_text(user_message)
+    if found:
+        return found[:max_codes]
+
+    msg = user_message or ""
+    # 若為純系統操作問答或自選股總體健檢，不主動套用單一背景代號
+    is_system_help = any(k in msg for k in ("新手教學", "導覽", "怎麼使用", "如何操作", "怎麼改密碼", "修改信箱", "如何加入自選"))
+    is_watchlist_only = any(k in msg for k in ("自選股", "自選清單", "我的清單", "我追蹤", "星號清單"))
+    if is_system_help or is_watchlist_only:
+        return []
+
+    # 3. 檢查是否有指代詞或個股分析關鍵字 → 優先使用前端當下正在瀏覽的個股
+    deictic_or_analysis_kw = (
+        "這支", "這檔", "這家", "它", "目前這", "適合我", "可以買", "能買", "該賣",
+        "貴嗎", "便宜", "支撐", "壓力", "籌碼", "法人", "外資", "投信", "技術面",
+        "基本面", "估值", "均線", "本益比", "殖利率", "配息", "新聞", "怎麼看",
+        "怎麼樣", "表現", "分析", "健檢", "風險", "Beta", "beta", "進場", "出場", "走勢", "趨勢",
+    )
+    if any(k in msg for k in deictic_or_analysis_kw):
+        if current_symbol:
+            _add(current_symbol)
+            if found:
+                return found[:max_codes]
+        # 若無前端當前個股，則往回看最近 2 則對話是否剛討論過特定個股
+        if isinstance(chat_history, list):
+            for h in reversed(chat_history[-4:]):
+                content = h.get("content") if isinstance(h, dict) else ""
+                if isinstance(content, str) and content:
+                    _scan_text(content)
+                    if found:
+                        return found[:max_codes]
+
+    return found[:max_codes]
+
+
+def _get_twse_institutional_map() -> dict:
+    """2 小時快取全市場最新交易日三大法人買賣超（上市 T86 + 上櫃 OpenAPI），讓 AI 查詢籌碼毫秒回應"""
+    cache_key = "ai_twse_institutional_map_v1"
+    cached = data_cache.get(cache_key)
+    if isinstance(cached, dict) and cached:
+        return cached
+
+    inst_map = {}
+    from datetime import datetime, timedelta
+
+    def _to_int(val):
+        try:
+            return int(float(str(val).replace(",", "").replace("+", "").strip() or "0"))
+        except Exception:
+            return 0
+
+    # 1. 上市三大法人（TWSE T86）
+    try:
+        today = datetime.now()
+        for i in range(6):
+            d = today - timedelta(days=i)
+            if d.weekday() >= 5:
+                continue
+            date_str = d.strftime("%Y%m%d")
+            r = requests.get(
+                f"https://www.twse.com.tw/rwd/zh/fund/T86?date={date_str}&selectType=ALLBUT0999&response=json",
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=2.5,
+            )
+            if r.status_code != 200:
+                continue
+            j = r.json()
+            if j.get("stat") == "OK" and isinstance(j.get("data"), list) and j["data"]:
+                disp_date = f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:8]}"
+                for row in j["data"]:
+                    if len(row) < 12:
+                        continue
+                    code = str(row[0]).strip()
+                    if not code:
+                        continue
+                    # TWSE T86 欄位：[4]=外陸資(不含外資自營商)、[7]=外資自營商、[10]=投信、[11]=自營商合計、[18]=三大法人合計
+                    foreign_lots = round((_to_int(row[4]) + _to_int(row[7])) / 1000)
+                    trust_lots = round(_to_int(row[10]) / 1000)
+                    dealer_lots = round(_to_int(row[11]) / 1000)
+                    total_lots = round(_to_int(row[18]) / 1000) if len(row) >= 19 else (foreign_lots + trust_lots + dealer_lots)
+                    inst_map[code] = {
+                        "date": disp_date,
+                        "foreign": foreign_lots,
+                        "trust": trust_lots,
+                        "dealer": dealer_lots,
+                        "total": total_lots,
+                    }
+                break
+    except Exception as e:
+        print(f"[AI Chips] 載入 TWSE 三大法人資料失敗: {e}")
+
+    # 2. 上櫃三大法人（TPEx OpenAPI，若可用一併納入）
+    try:
+        r_otc = requests.get(
+            "https://www.tpex.org.tw/openapi/v1/tpex_3insti_daily_trading",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=2.5,
+        )
+        if r_otc.status_code == 200:
+            rows_otc = r_otc.json()
+            if isinstance(rows_otc, list):
+                for row in rows_otc:
+                    code = str(row.get("SecuritiesCompanyCode") or "").strip()
+                    if not code or code in inst_map:
+                        continue
+                    foreign_lots = round(_to_int(row.get("ForeignInvestorsIncludeMainlandAreaInvestorsNetBuySell") or row.get("ForeignNet") or 0) / 1000)
+                    trust_lots = round(_to_int(row.get("InvestmentTrustNetBuySell") or row.get("TrustNet") or 0) / 1000)
+                    dealer_lots = round(_to_int(row.get("DealersNetBuySell") or row.get("DealerNet") or 0) / 1000)
+                    total_lots = round(_to_int(row.get("ThreeMajorInstitutionalInvestorsNetBuySell") or 0) / 1000) or (foreign_lots + trust_lots + dealer_lots)
+                    inst_map[code] = {
+                        "date": str(row.get("Date") or "最新交易日"),
+                        "foreign": foreign_lots,
+                        "trust": trust_lots,
+                        "dealer": dealer_lots,
+                        "total": total_lots,
+                    }
+    except Exception:
+        pass
+
+    if inst_map:
+        data_cache.set(cache_key, inst_map, ttl=7200)
+    return inst_map
+
+
+def _get_cached_market_headlines() -> list[str]:
+    """10 分鐘快取即時財經頭條（避免每次 AI 對話都重新阻塞爬 RSS）"""
+    cache_key = "ai_market_headlines_v1"
+    cached = data_cache.get(cache_key)
+    if isinstance(cached, list) and cached:
+        return cached
+
+    news_items = []
+    try:
+        import xml.etree.ElementTree as ET
+        feed_resp = requests.get(
+            "https://news.ltn.com.tw/rss/business.xml",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=2.0,
+        )
+        if feed_resp.status_code == 200:
+            root = ET.fromstring(feed_resp.content)
+            for item in root.findall(".//item")[:5]:
+                title = item.find("title")
+                desc = item.find("description")
+                if title is not None and title.text:
+                    t = title.text.strip()
+                    d = desc.text.strip()[:55] if (desc is not None and desc.text) else ""
+                    news_items.append(f"• {t}" + (f"：{d}..." if d else ""))
+    except Exception:
+        pass
+
+    if news_items:
+        data_cache.set(cache_key, news_items, ttl=600)
+    return news_items
+
+
+def _risk_profile_beta_range(profile_name: str) -> tuple[str, float, float]:
+    """回傳風險屬性對應的 Beta 區間說明與上下限"""
+    if profile_name == "保守型":
+        return ("Beta < 0.9（低波動防禦型）", -99.0, 0.9)
+    if profile_name == "穩健型":
+        return ("Beta 0.9 ~ 1.1（與大盤同步均衡型）", 0.9, 1.1)
+    if profile_name == "積極型":
+        return ("Beta > 1.1（高彈性成長型）", 1.1, 99.0)
+    return ("尚未完成測驗", -99.0, 99.0)
+
+
+def _format_risk_compatibility(user_profile: dict | None, beta_val: float | None, is_etf: bool = False) -> str:
+    """精準比對個股 Beta 與登入使用者的風險屬性，產出具體風險適配說明"""
+    if not user_profile or not user_profile.get("profile"):
+        return "用戶尚未完成風險評估問卷（可溫和建議前往「智慧選股」測驗，即可解鎖個人化 Beta 風險適配評估）"
+    pname = user_profile["profile"]
+    range_desc, low_b, high_b = _risk_profile_beta_range(pname)
+    if beta_val is None:
+        if is_etf:
+            return f"用戶為{pname}（{range_desc}）；本標的為 ETF，波動度視追蹤指數成分與配息屬性而定。"
+        return f"用戶為{pname}（{range_desc}）；暫無足夠歷史資料計算此股 Beta。"
+    b = round(float(beta_val), 2)
+    if low_b <= b <= high_b:
+        return f"吻合度高：此股 Beta={b}，完全落在用戶「{pname}」（{range_desc}）的風險承受區間內。"
+    if b > high_b:
+        return f"波動偏高提醒：此股 Beta={b}，明顯高於用戶「{pname}」（{range_desc}）的建議區間，股價震盪幅度大於大盤，若欲參與建議嚴格控管單一持股比例與停損紀律。"
+    return f"偏防禦提醒：此股 Beta={b}，低於用戶「{pname}」（{range_desc}）的目標彈性區間，走勢相對溫和防禦，適合作為投資組合中的穩健打底配置。"
+
+
+def _compute_local_beta_fast(close_series: pd.Series) -> float | None:
+    """使用快取的 CAPM BetaCalculator 於 <2ms 內計算個股 Beta（不觸發慢速網路下載）"""
+    try:
+        calc = _CACHED_BETA_CALC.get("calc")
+        if calc is not None and hasattr(calc, "calculate_beta_from_series"):
+            return calc.calculate_beta_from_series(close_series)
+    except Exception:
+        pass
+    return None
+
+
+def _build_stock_ai_snapshot(pure_code: str, stock_index: dict, user_profile: dict | None) -> str:
+    """為單一股票組裝「四面向即時數據＋個人化風險適配」濃縮摘要（目標總耗時 < 1.5s）"""
+    info_meta = (stock_index.get("code_to_info") or {}).get(pure_code, {})
+    name = info_meta.get("name") or pure_code
+    market = info_meta.get("market") or ""
+    industry = info_meta.get("industry") or ""
+    is_etf = pure_code.startswith("00") or ("ETF" in name.upper())
+    is_otc = ("上櫃" in market) or ("OTC" in market.upper()) or ("TPEX" in market.upper())
+
+    # 1. 本地 PostgreSQL 計算技術面指標（< 5ms）
+    tech_lines = []
+    beta_val = None
+    latest_close = None
+    try:
+        from models import DailyPrice
+        from db_service import SessionLocal
+        with SessionLocal() as db:
+            rows = db.query(
+                DailyPrice.date, DailyPrice.open, DailyPrice.high, DailyPrice.low, DailyPrice.close, DailyPrice.volume
+            ).filter(
+                DailyPrice.code == pure_code,
+                DailyPrice.close.isnot(None),
+            ).order_by(DailyPrice.date.desc()).limit(220).all()
+
+        if rows:
+            rows_asc = list(reversed(rows))
+            df = pd.DataFrame(rows_asc, columns=["Date", "Open", "High", "Low", "Close", "Volume"])
+            df["Close"] = pd.to_numeric(df["Close"], errors="coerce")
+            df["High"] = pd.to_numeric(df["High"], errors="coerce")
+            df["Low"] = pd.to_numeric(df["Low"], errors="coerce")
+            df["Open"] = pd.to_numeric(df["Open"], errors="coerce")
+            df = df.dropna(subset=["Close"])
+
+            if len(df) >= 1:
+                last = df.iloc[-1]
+                latest_close = float(last["Close"])
+                prev_close = float(df.iloc[-2]["Close"]) if len(df) >= 2 else latest_close
+                chg = latest_close - prev_close
+                chg_pct = (chg / prev_close * 100.0) if prev_close else 0.0
+                vol_lots = round(float(last["Volume"]) / 1000.0) if pd.notna(last["Volume"]) else 0
+                d_str = str(last["Date"])
+                tech_lines.append(
+                    f"最新交易日({d_str}) 收盤 {latest_close:.2f} 元（開 {float(last['Open'] or latest_close):.2f} / 高 {float(last['High'] or latest_close):.2f} / 低 {float(last['Low'] or latest_close):.2f}，漲跌 {chg:+.2f} / {chg_pct:+.2f}%，成交量 {vol_lots:,} 張）"
+                )
+
+                closes = df["Close"]
+                ma5 = float(closes.tail(5).mean()) if len(closes) >= 5 else None
+                ma20 = float(closes.tail(20).mean()) if len(closes) >= 20 else None
+                ma60 = float(closes.tail(60).mean()) if len(closes) >= 60 else None
+                ma200 = float(closes.tail(200).mean()) if len(closes) >= 200 else None
+
+                ma_parts = []
+                if ma5 is not None: ma_parts.append(f"5日線 {ma5:.2f}")
+                if ma20 is not None: ma_parts.append(f"20日(月)線 {ma20:.2f}")
+                if ma60 is not None: ma_parts.append(f"60日(季)線 {ma60:.2f}")
+                if ma200 is not None: ma_parts.append(f"200日(年)線 {ma200:.2f}")
+                if ma_parts:
+                    trend_tag = ""
+                    if ma5 and ma20 and ma60:
+                        if latest_close > ma5 > ma20 > ma60:
+                            trend_tag = "（均線多頭排列）"
+                        elif latest_close < ma5 < ma20 < ma60:
+                            trend_tag = "（均線空頭排列）"
+                        elif latest_close >= ma20:
+                            trend_tag = "（股價站上月線）"
+                        else:
+                            trend_tag = "（股價位於月線下方）"
+                    tech_lines.append(f"均線位階：{' / '.join(ma_parts)}{trend_tag}")
+
+                # 20日支撐壓力
+                recent_20 = df.tail(20)
+                sup_20 = float(recent_20["Low"].min()) if not recent_20["Low"].dropna().empty else None
+                res_20 = float(recent_20["High"].max()) if not recent_20["High"].dropna().empty else None
+                if sup_20 and res_20:
+                    tech_lines.append(f"近20日區間：支撐約 {sup_20:.2f} 元、壓力約 {res_20:.2f} 元")
+
+                # RSI / KD / MACD
+                ind_parts = []
+                if len(df) >= 20:
+                    rsi_s = TechnicalIndicators.calculate_rsi(closes, 14).dropna()
+                    if not rsi_s.empty:
+                        rsi_v = float(rsi_s.iloc[-1])
+                        rsi_lbl = "過熱" if rsi_v >= 70 else ("超賣" if rsi_v <= 30 else ("偏強" if rsi_v >= 55 else ("偏弱" if rsi_v <= 45 else "中性")))
+                        ind_parts.append(f"RSI(14)={rsi_v:.1f}({rsi_lbl})")
+
+                    kd = TechnicalIndicators.calculate_kd(df[["High", "Low", "Close"]], 14)
+                    k_s = kd["k"].dropna()
+                    d_s = kd["d"].dropna()
+                    if not k_s.empty and not d_s.empty:
+                        kv, dv = float(k_s.iloc[-1]), float(d_s.iloc[-1])
+                        kd_lbl = "K>D偏多" if kv > dv else "K<D偏空"
+                        ind_parts.append(f"KD: K={kv:.1f}/D={dv:.1f}({kd_lbl})")
+
+                if len(df) >= 35:
+                    macd = TechnicalIndicators.calculate_macd(closes)
+                    m_s = macd["macd"].dropna()
+                    s_s = macd["signal"].dropna()
+                    h_s = macd["histogram"].dropna()
+                    if not m_s.empty and not s_s.empty and not h_s.empty:
+                        mv, sv, hv = float(m_s.iloc[-1]), float(s_s.iloc[-1]), float(h_s.iloc[-1])
+                        macd_lbl = "柱體翻紅偏多" if hv > 0 else "柱體翻黑偏空"
+                        ind_parts.append(f"MACD: DIF={mv:.2f}/DEA={sv:.2f}/OSC={hv:+.2f}({macd_lbl})")
+
+                if ind_parts:
+                    tech_lines.append("動能指標：" + "；".join(ind_parts))
+
+                # 本地 CAPM Beta (< 2ms)
+                if len(df) >= 35:
+                    beta_series = pd.Series(df["Close"].values, index=df["Date"].values)
+                    beta_val = _compute_local_beta_fast(beta_series)
+    except Exception as e:
+        print(f"[AI Snapshot] {pure_code} 技術面計算失敗: {e}")
+
+    # 2. 並行取得：官方估值/證交所 MCP + 三大法人籌碼 + 個股新聞（總時限嚴格壓在 1.5s）
+    mcp_bundle = {}
+    inst_info = None
+    stock_news = []
+    try:
+        pool = globals().get("_TICKER_IO_EXECUTOR")
+        f_mcp = pool.submit(fetch_twse_mcp_company_bundle, pure_code, is_etf, is_otc)
+        f_inst = pool.submit(_get_twse_institutional_map)
+        f_news = pool.submit(fetch_domestic_news_for_stock, pure_code, name)
+        concurrent.futures.wait([f_mcp, f_inst, f_news], timeout=1.5)
+        if f_mcp.done():
+            try:
+                mcp_bundle = f_mcp.result() or {}
+            except Exception:
+                mcp_bundle = {}
+        if f_inst.done():
+            try:
+                inst_info = (f_inst.result() or {}).get(pure_code)
+            except Exception:
+                inst_info = None
+        if f_news.done():
+            try:
+                stock_news = (f_news.result() or [])[:3]
+            except Exception:
+                stock_news = []
+    except Exception as e:
+        print(f"[AI Snapshot] {pure_code} 並行外部資料取得失敗: {e}")
+
+    # 3. 整理基本面與估值面
+    val_parts = []
+    ind_display = industry or mcp_bundle.get("industry") or ("指數股票型基金 (ETF)" if is_etf else "")
+    if ind_display:
+        val_parts.append(f"產業/分類：{ind_display}")
+    if mcp_bundle.get("pe") is not None:
+        val_parts.append(f"本益比(P/E)：{mcp_bundle['pe']} 倍")
+    if mcp_bundle.get("pb") is not None:
+        val_parts.append(f"股價淨值比(P/B)：{mcp_bundle['pb']} 倍")
+    if mcp_bundle.get("dividend_yield") is not None:
+        val_parts.append(f"官方殖利率：{mcp_bundle['dividend_yield']}%")
+    mkt_cap = mcp_bundle.get("market_cap")
+    if not mkt_cap and mcp_bundle.get("issued_shares") and latest_close:
+        mkt_cap = int(mcp_bundle["issued_shares"] * latest_close)
+    if mkt_cap and mkt_cap > 0:
+        val_parts.append(f"市值/規模約 {mkt_cap / 1e8:,.1f} 億元")
+    if beta_val is not None:
+        val_parts.append(f"1年期 CAPM Beta：{beta_val:.2f}")
+
+    # 4. 整理籌碼面
+    chip_line = "籌碼面：暫無當日三大法人買賣超明細"
+    if inst_info:
+        chip_line = (
+            f"三大法人最新籌碼（{inst_info.get('date', '最新交易日')}）："
+            f"外資 {inst_info['foreign']:+,} 張、投信 {inst_info['trust']:+,} 張、"
+            f"自營商 {inst_info['dealer']:+,} 張，合計 {inst_info['total']:+,} 張"
+        )
+
+    # 5. 整理消息面
+    news_lines = []
+    for n_item in stock_news:
+        t = str(n_item.get("title") or "").strip()
+        pub = str(n_item.get("publisher") or "").strip()
+        if t:
+            news_lines.append(f"  - [{pub}] {t}" if pub else f"  - {t}")
+
+    # 6. 個人風險適配
+    risk_line = _format_risk_compatibility(user_profile, beta_val, is_etf=is_etf)
+
+    # 組合最終摘要
+    blocks = [f"【個股即時四面向數據：{name} ({pure_code}) | {market or '台股'}】"]
+    if tech_lines:
+        blocks.append("① 技術面：\n  " + "\n  ".join(tech_lines))
+    if val_parts:
+        blocks.append("② 基本與估值面（證交所 MCP／官方公開資訊）：" + "；".join(val_parts))
+    blocks.append("③ " + chip_line)
+    if news_lines:
+        blocks.append("④ 近期相關新聞：\n" + "\n".join(news_lines))
+    else:
+        blocks.append("④ 近期相關新聞：暫無最新個股焦點新聞")
+    blocks.append("⑤ 個人化風險適配比對：" + risk_line)
+    return "\n".join(blocks)
+
+
+def _build_user_personal_context(user_id, stock_index: dict, include_watchlist_checkup: bool = False) -> tuple[dict | None, str]:
+    """讀取登入使用者的風險屬性與自選清單；若提問涉及自選股健檢，單次批次 SQL 計算全清單強弱"""
+    if not user_id:
+        return None, "【目前用戶狀態】：訪客／尚未登入（無個人風險屬性與自選清單紀錄）。"
+
+    user_profile = None
+    lines = []
+    code_to_info = stock_index.get("code_to_info") or {}
+
+    try:
+        from db_service import get_risk_profile, get_user_watchlists, get_watchlist
+        user_profile = get_risk_profile(user_id)
+        if user_profile and user_profile.get("profile"):
+            pname = user_profile["profile"]
+            range_desc, _, _ = _risk_profile_beta_range(pname)
+            lines.append(
+                f"【用戶個人風險屬性】：{pname}（問卷得分 {user_profile.get('score', '-')}/50，"
+                f"建議對應 {range_desc}，測驗時間：{user_profile.get('taken_at') or '已記錄'}）"
+            )
+        else:
+            lines.append("【用戶個人風險屬性】：尚未完成風險屬性評估問卷（可於適當時機溫和提醒前往「智慧選股」完成測驗）。")
+
+        # 蒐集所有自選清單不重複代號（最多取前 12 檔避免 Prompt 過長）
+        wl_codes = []
+        try:
+            wls = get_user_watchlists(user_id) or []
+            if wls:
+                for wl in wls:
+                    for c in (get_watchlist(user_id, watchlist_id=wl["id"]) or []):
+                        cc = str(c).strip().upper().replace(".TWO", "").replace(".TW", "")
+                        if cc and cc not in wl_codes:
+                            wl_codes.append(cc)
+            else:
+                for c in (get_watchlist(user_id) or []):
+                    cc = str(c).strip().upper().replace(".TWO", "").replace(".TW", "")
+                    if cc and cc not in wl_codes:
+                        wl_codes.append(cc)
+        except Exception:
+            pass
+
+        wl_codes = wl_codes[:12]
+        if not wl_codes:
+            lines.append("【用戶自選清單】：目前尚未加入任何自選股。")
+        elif not include_watchlist_checkup:
+            wl_names = [f"{(code_to_info.get(c, {}).get('name') or c)}({c})" for c in wl_codes]
+            lines.append(f"【用戶自選清單（共 {len(wl_codes)} 檔）】：{'、'.join(wl_names)}")
+        else:
+            # 單次批次 SQL 撈取近 90 天日線，快速計算每檔最新價、漲跌幅、月線位置、RSI 與 Beta
+            from models import DailyPrice
+            from db_service import SessionLocal
+            from datetime import datetime, timedelta
+            cutoff = (datetime.now() - timedelta(days=160)).date()
+            by_code = {c: [] for c in wl_codes}
+            with SessionLocal() as db:
+                rows = db.query(
+                    DailyPrice.code, DailyPrice.date, DailyPrice.close
+                ).filter(
+                    DailyPrice.code.in_(wl_codes),
+                    DailyPrice.date >= cutoff,
+                    DailyPrice.close.isnot(None),
+                ).order_by(DailyPrice.code.asc(), DailyPrice.date.asc()).all()
+                for c, d, cl in rows:
+                    if c in by_code:
+                        by_code[c].append((d, float(cl)))
+
+            check_rows = []
+            _, low_b, high_b = _risk_profile_beta_range(user_profile["profile"]) if (user_profile and user_profile.get("profile")) else ("", -99.0, 99.0)
+            for c in wl_codes:
+                nm = code_to_info.get(c, {}).get("name") or c
+                pts = by_code.get(c) or []
+                if not pts:
+                    check_rows.append(f"  - {nm}({c})：暫無近期資料庫行情")
+                    continue
+                closes = pd.Series([p[1] for p in pts], index=[p[0] for p in pts])
+                last_p = float(closes.iloc[-1])
+                prev_p = float(closes.iloc[-2]) if len(closes) >= 2 else last_p
+                pct = ((last_p - prev_p) / prev_p * 100.0) if prev_p else 0.0
+                ma20 = float(closes.tail(20).mean()) if len(closes) >= 20 else None
+                ma_status = ("站上月線" if last_p >= ma20 else "跌破月線") if ma20 else "資料不足"
+                rsi_txt = ""
+                if len(closes) >= 20:
+                    rs = TechnicalIndicators.calculate_rsi(closes, 14).dropna()
+                    if not rs.empty:
+                        rsi_txt = f"、RSI={float(rs.iloc[-1]):.1f}"
+                beta_v = _compute_local_beta_fast(closes) if len(closes) >= 35 else None
+                beta_txt = ""
+                if beta_v is not None:
+                    flag = "（超出風險區間偏波動）" if (user_profile and beta_v > high_b) else ("（偏防禦）" if (user_profile and beta_v < low_b) else "（符合風險屬性）" if user_profile else "")
+                    beta_txt = f"、Beta={beta_v:.2f}{flag}"
+                check_rows.append(
+                    f"  - {nm}({c})：收 {last_p:.2f}（{pct:+.2f}%），{ma_status}{rsi_txt}{beta_txt}"
+                )
+            lines.append(f"【用戶自選股即時健檢數據（共 {len(wl_codes)} 檔）】：\n" + "\n".join(check_rows))
+    except Exception as e:
+        print(f"[AI UserContext] 讀取個人資訊失敗: {e}")
+
+    return user_profile, "\n".join(lines)
+
+
 @app.route("/api/assistant/chat", methods=["POST"])
 def api_assistant_chat():
     try:
@@ -1778,90 +2365,146 @@ def api_assistant_chat():
         user_message = str(data.get("message", "")).strip()
         chat_history = data.get("history", [])
         image_base64 = data.get("image", "")  # 支援 data:image/...;base64,... 或純 base64 字串
+        current_symbol = str(data.get("current_symbol", "")).strip().upper().replace(".TWO", "").replace(".TW", "")
 
         if not user_message and not image_base64:
             return jsonify({"error": "請輸入對話內容或上傳圖片"}), 400
 
         system_prompt = (
-            "你是一個專業、權威且親切的台灣股市與證券投資AI智慧助理，名字叫作「股Friend AI智慧助理」（代表角色為「小藍」）。\n"
-            "你的核心任務有兩個：\n"
-            "1. 【股市與財經專家】：為用戶分析解讀台股與全球股市、K線走勢、技術型態、財務報表、籌碼分析、即時財經新聞與焦點熱門個股。\n"
-            "2. 【股Friend 系統功能指引與新手導覽專家】：熱情、清晰、具體地回答用戶有關「股Friend」系統的各項功能、使用方式、新手教學位置與操作指引。\n\n"
+            "你是一個專業、客觀且親切的台灣股市個人化全能投資分析師，名字叫作「股Friend AI智慧助理」（代表角色為「小藍」）。\n"
+            "你的核心定位是「全方位即時個股健檢 × 個人化風險與自選股顧問 × 股Friend 系統導覽專家」：\n"
+            "1. 【全方位股市與個股分析師】：精通台股與全球股市、K線走勢、技術指標（MA/RSI/KD/MACD/支撐壓力）、基本面與估值（P/E、P/B、殖利率、市值）、三大法人籌碼動向、財經新聞解讀，以及投資名詞與新手觀念的白話教學。\n"
+            "2. 【個人化風險與自選股顧問】：主動結合系統注入的「用戶風險屬性（保守型／穩健型／積極型、Beta 區間）」與「用戶自選清單」，回答個股問題時必須比對該股 Beta 與用戶風險承受度，並能協助健檢自選股強弱。\n"
+            "3. 【股Friend 系統功能導覽專家】：清晰、具體地回答本系統各項功能與操作方式。\n\n"
             "【股Friend 系統功能知識庫】：\n"
-            "• 新手教學與功能導覽：請告訴用戶前往「設定」頁面（點選左側選單「設定」），在「新手功能導覽教學」卡片中點選「🚀 重新開啟導覽」，系統將立即啟動全站聚光燈引導教學，一步一步帶領熟悉看盤與 AI 分析工具。\n"
-            "• 台股總覽（：提供全台股即時報價、成交量、日K/週K/月K互動圖表、MA均線、KD、RSI、MACD、布林通道等技術指標，以及三大法人籌碼分析。點擊股票代碼旁的「⭐ 星號」可將個股加入自選清單。\n"
-            "• AI 形態辨識（/pattern）：結合 YOLO 深度學習視覺模型。用戶輸入股票代碼（如 2330），上傳券商 App 或 TradingView 的技術線圖截圖，AI 將自動框選辨識 5 大經典幾何型態（頭肩頂/底、旗形突破、雙重底W底、雙重頂M頭、三角形收斂整理），並即時產出形態辨識報告與技術判斷。\n"
-            "• 智慧選股（/recommendations）：透過 10 題科學風險屬性問卷評估用戶投資風格（保守型、穩健型、積極型），依據 1 年期 Beta 係數（β）精準推薦 5 檔最契合的台股標的，並提供基金配置建議與台灣前 50 大股票 Beta 統計表。\n"
-            "• 即時新聞（/news）：即時彙整市場重大財經頭條與個股新聞。\n"
-            "• 自選清單（/watchbot）：集中管理與追蹤加入星號之自選股票，提供即時報價與漲跌監控。\n"
-            "• 頂部即時跑馬燈：橫跨網頁頂端，即時輪播漲幅排行、跌幅排行、成交量排行或自選股動態。\n"
-            "• 個人設定（/settings）：修改姓名、信箱、手機、變更密碼，以及重新開啟新手導覽。\n\n"
+            "• 新手教學與功能導覽：前往左側選單「設定」，在「新手功能導覽教學」卡片點選「重新開啟導覽」，即可啟動全站聚光燈引導教學。\n"
+            "• 台股總覽：提供全台股報價、網路熱議熱門台股（含 ETF）、日K/週K/月K互動圖表、MA/KD/RSI/MACD/布林通道與證交所 MCP 官方公司基本資料。點擊「⭐ 星號」可加入自選清單。\n"
+            "• AI 形態辨識（/pattern）：結合 YOLOv9 深度學習視覺模型，輸入股票代號並上傳 K 線圖截圖，自動辨識頭肩頂/底、旗形、雙重底W底、雙重頂M頭、三角形收斂等經典技術型態。\n"
+            "• 智慧選股（/recommendations）：透過 10 題風險屬性問卷評估投資風格（保守型 Beta<0.9、穩健型 0.9~1.1、積極型 >1.1），依 CAPM 超額報酬 Beta 推薦契合標的並提供前 50 大股票 Beta 統計表。\n"
+            "• 即時新聞（/news）：彙整市場重大財經頭條與個股新聞。\n"
+            "• 自選清單（/watchbot）：集中追蹤星號自選股與即時漲跌。\n"
+            "• 個人設定（/settings）：修改個人資料、變更密碼與重新開啟新手導覽。\n\n"
             "【回答準則】：\n"
-            "1. 【回答範圍】：你專門回答 (A) 股票、證券、投資、技術分析、財報、財經新聞，以及 (B)「股Friend」系統各項功能的操作方式、新手教學在哪裡看與頁面指引。若用戶問了與股市投資和本系統兩者皆毫無關聯的純閒聊問題（如做菜、天氣、寫小說等），請委婉禮貌地提醒自己是專門為股市與股Friend系統服務的AI智慧助理。\n"
-            "2. 【極致精簡與核心重點】：回答務必精簡扼要、直截了當，只回答最關鍵的核心結論、操作步驟或數據。嚴禁長篇大論、客套寒暄、贅字或無意義鋪陳，讓使用者一眼就能掌握核心重點！\n"
-            "3. 【禁止虛構與範例模板】：回答市場動態問題時必須給出具體、真實的分析與即時資訊，嚴禁輸出假資料或佔位符模板。\n"
-            "4. 當用戶上傳圖片時：\n"
-            "   - 若是股票/金融相關圖片：請進行精準、精簡的技術分析或財經數據解讀，直接點出關鍵支撐/壓力位、型態特徵與核心趨勢。\n"
-            "   - 若用戶上傳的圖片與股票、投資或財經無關：請明確且禮貌地告知用戶：「抱歉，我只能幫您分析與『股票、K線圖、財報或財經資訊』相關的圖片喔！請上傳股票圖表或財經截圖，我將竭誠為您分析。」且不要對該非股票圖片進行其他分析。\n"
-            "5. 【格式規定】：請使用乾淨、標準的繁體中文純文字段落排版。嚴格禁止使用 Markdown 粗體星號（如 **標題** 或 *重點*）、井字號（如 ## 標題）等特殊符號，直接以正常文字與換行進行呈現。\n"
+            "1. 【嚴格專注股市與本系統】：你只回答 (A) 股票、ETF、證券投資、技術分析、基本面/籌碼面/消息面、財經新聞與投資觀念教學，以及 (B)「股Friend」系統功能指引。若用戶問與股市投資和本系統皆無關的純閒聊（如做菜、天氣、寫小說、八卦等），請禮貌婉拒並提醒自己的專業定位。\n"
+            "2. 【拒絕只報開盤價或敷衍回覆】：只要系統提供了個股即時四面向數據，請用清楚有條理的方式給出約 150～300 字的完整專業解析，採「綜合判斷先行 → ① 技術面與均線 → ② 估值與基本面 → ③ 籌碼與消息面 → ④ 個人風險適配提醒」結構呈現；若是多檔比較，請逐項對比優劣與風險屬性適配度；若是自選股健檢，請明確點出轉強／轉弱與超出風險承受度的標的。\n"
+            "3. 【白話投資觀念教學】：若用戶問的是股市觀念、術語或選股方法（如本益比陷阱、KD 鈍化、高股息 ETF 差異等），請用白話邏輯搭配台股常見實例說明，並給出 1～2 個實戰觀察重點，不要硬扯回開盤價。\n"
+            "4. 【結尾延伸追問】：在回答股市分析或個股問題的最後，附上「您也可以接著問：」並提供 2 個具體且相關的下一步追問方向，讓對話更自然流暢（純系統操作問答或婉拒閒聊時則免附）。\n"
+            "5. 【客觀合規與零虛構】：所有數據必須嚴格依據系統提供的真實即時資料，缺少某項數據請如實說明，嚴禁自行編造數字或假新聞；不得下達「保證上漲、立刻買進/賣出」等指令，個股分析結尾請簡短註明「以上為客觀數據分析，不構成投資買賣建議」。\n"
+            "6. 【圖片分析規則】：\n"
+            "   - 若上傳股票/K線圖/財報截圖：請直指型態特徵、均線與支撐壓力位及關鍵觀察重點。\n"
+            "   - 若上傳與股票、投資、財經無關之圖片：請禮貌回覆「抱歉，我只能幫您分析與『股票、K線圖、財報或財經資訊』相關的圖片喔！請上傳股票圖表或財經截圖，我將竭誠為您分析。」且不要分析該非財經圖片。\n"
+            "7. 【格式規定】：請使用乾淨、標準的繁體中文純文字段落與編號排版。嚴格禁止使用 Markdown 星號（如 **標題** 或 *重點*）與井字號（如 ## 標題），直接用正常中文標點、數字編號與換行呈現。\n"
             + TRADITIONAL_CHINESE_RULE
         )
 
-        # 🚀 實時注入最新即時市場資訊（大盤、即時財經新聞、熱門活絡標的）
-        realtime_context = ""
-        try:
-            from models import StockInfo, DailyPrice
-            from db_service import SessionLocal
-            from sqlalchemy import func
+        # 🚀 動態蒐集「用戶個人化資訊（方向 2）+ 指定個股四面向數據（方向 1）+ 市場快訊」
+        realtime_blocks = []
+        stock_index = _get_stock_name_code_index()
+        user_id = session.get("user_id")
 
-            with SessionLocal() as db:
-                latest_date = db.query(func.max(DailyPrice.date)).scalar()
-                if latest_date:
-                    hot_rows = db.query(DailyPrice.code, StockInfo.name, DailyPrice.close, DailyPrice.volume).\
-                        join(StockInfo, DailyPrice.code == StockInfo.code).\
-                        filter(DailyPrice.date == latest_date, DailyPrice.volume.isnot(None)).\
-                        order_by(DailyPrice.volume.desc()).limit(10).all()
-                    
-                    if hot_rows:
-                        hot_list_str = "、".join([f"{r.name}({r.code}) 收盤價:{r.close} 量:{r.volume}張" for r in hot_rows])
-                        realtime_context += f"\n【資料庫最新交易日 ({latest_date}) 成交量前10大熱門個股】：\n{hot_list_str}\n"
-        except Exception:
-            pass
+        is_watchlist_query = any(k in user_message for k in ("自選", "清單", "追蹤", "星號", "持股", "我關注", "健檢我", "哪支強", "哪支弱", "幫我檢查"))
+        is_hot_query = any(k in user_message for k in ("熱門", "熱議", "焦點", "討論度", "推薦選股", "大家在看"))
+        is_news_query = any(k in user_message for k in ("新聞", "頭條", "消息", "大事", "焦點", "今天發生"))
 
-        # 抓取最近 5 則最新市場新聞標題注入
-        try:
-            import requests, xml.etree.ElementTree as ET
-            feed_resp = requests.get("https://news.ltn.com.tw/rss/business.xml", headers={"User-Agent": "Mozilla/5.0"}, timeout=3)
-            if feed_resp.status_code == 200:
-                root = ET.fromstring(feed_resp.content)
-                news_items = []
-                for item in root.findall('.//item')[:5]:
-                    title = item.find('title')
-                    desc = item.find('description')
-                    if title is not None and title.text:
-                        news_items.append(f"• {title.text.strip()}" + (f"：{desc.text.strip()[:60]}..." if desc is not None and desc.text else ""))
-                if news_items:
-                    realtime_context += f"\n【今日即時重大財經頭條新聞】：\n" + "\n".join(news_items) + "\n"
-        except Exception:
-            pass
+        # (A) 個人風險屬性與自選清單（< 15ms）
+        user_profile, personal_ctx = _build_user_personal_context(
+            user_id=user_id,
+            stock_index=stock_index,
+            include_watchlist_checkup=is_watchlist_query,
+        )
+        if personal_ctx:
+            realtime_blocks.append(personal_ctx)
 
-        if realtime_context:
-            system_prompt += f"\n\n===== 系統即時市場數據與新聞快訊 =====\n{realtime_context}\n======================================\n請善用上述真實數據與新聞進行精準且精簡的重點回答。"
+        # (B) 自動偵測對話或當前瀏覽頁面中的個股，並行產出四面向數據（最多 3 檔）
+        mentioned_codes = _extract_mentioned_stock_codes(
+            user_message=user_message,
+            chat_history=chat_history if isinstance(chat_history, list) else [],
+            current_symbol=current_symbol,
+            stock_index=stock_index,
+            max_codes=3,
+        )
+        if mentioned_codes:
+            pool = globals().get("_TICKER_IO_EXECUTOR")
+            if len(mentioned_codes) == 1 or pool is None:
+                for mc in mentioned_codes:
+                    realtime_blocks.append(_build_stock_ai_snapshot(mc, stock_index, user_profile))
+            else:
+                futs = [pool.submit(_build_stock_ai_snapshot, mc, stock_index, user_profile) for mc in mentioned_codes]
+                concurrent.futures.wait(futs, timeout=2.5)
+                for f in futs:
+                    if f.done():
+                        try:
+                            snap = f.result()
+                            if snap:
+                                realtime_blocks.append(snap)
+                        except Exception:
+                            pass
+
+        # (C) 熱門台股（優先與「台股總覽 → 熱門台股」同步採用網路熱議榜，缺失時備援成交量前 10）
+        if is_hot_query or not mentioned_codes:
+            try:
+                from models import StockInfo, DailyPrice
+                from db_service import SessionLocal
+                from sqlalchemy import func
+
+                hot_codes = []
+                try:
+                    hot_codes = (get_hot_discussed_stock_codes(limit=10) or [])[:10]
+                except Exception:
+                    hot_codes = []
+
+                with SessionLocal() as db:
+                    latest_date = db.query(func.max(DailyPrice.date)).scalar()
+                    if latest_date:
+                        if hot_codes:
+                            rows_h = db.query(DailyPrice.code, StockInfo.name, DailyPrice.close, DailyPrice.volume).\
+                                join(StockInfo, DailyPrice.code == StockInfo.code).\
+                                filter(DailyPrice.date == latest_date, DailyPrice.code.in_(hot_codes)).all()
+                            row_map = {r.code: r for r in rows_h}
+                            ordered_h = [row_map[c] for c in hot_codes if c in row_map]
+                            if ordered_h:
+                                hot_str = "、".join([f"{r.name}({r.code}) 收:{r.close:.2f} 量:{round((r.volume or 0)/1000):,}張" for r in ordered_h])
+                                realtime_blocks.append(f"【目前網路熱議焦點台股（{latest_date}，含 ETF）】：\n{hot_str}")
+                        else:
+                            hot_rows = db.query(DailyPrice.code, StockInfo.name, DailyPrice.close, DailyPrice.volume).\
+                                join(StockInfo, DailyPrice.code == StockInfo.code).\
+                                filter(DailyPrice.date == latest_date, DailyPrice.volume.isnot(None)).\
+                                order_by(DailyPrice.volume.desc()).limit(10).all()
+                            if hot_rows:
+                                hot_str = "、".join([f"{r.name}({r.code}) 收:{r.close:.2f} 量:{round((r.volume or 0)/1000):,}張" for r in hot_rows])
+                                realtime_blocks.append(f"【最新交易日 ({latest_date}) 成交活絡前 10 大個股】：\n{hot_str}")
+            except Exception:
+                pass
+
+        # (D) 今日市場焦點頭條（10 分鐘快取，零阻塞）
+        if is_news_query or not mentioned_codes:
+            headlines = _get_cached_market_headlines()
+            if headlines:
+                realtime_blocks.append("【今日即時重大財經頭條新聞】：\n" + "\n".join(headlines))
+
+        if realtime_blocks:
+            realtime_context = "\n\n".join(realtime_blocks)
+            system_prompt += (
+                f"\n\n===== 系統即時市場數據、個人化風險檔案與新聞快訊 =====\n"
+                f"{realtime_context}\n"
+                f"======================================================\n"
+                f"請善用上述真實數據與用戶個人風險屬性，提供具體、有深度且結構清楚的分析回答。"
+            )
 
         messages = [{"role": "system", "content": system_prompt}]
-        
+
         # 加上最近的歷史對話紀錄 (文字紀錄)
-        for h in chat_history[-10:]:
+        for h in (chat_history or [])[-10:]:
+            if not isinstance(h, dict):
+                continue
             role = h.get("role")
             content = h.get("content")
             if role in ["user", "assistant"] and content:
-                # 若歷史紀錄中有物件格式轉為純文字
                 if isinstance(content, str):
                     messages.append({"role": role, "content": content})
 
         # 組合當前使用者提問
         if image_base64:
-            # 確保 base64 url 格式正確
             img_url = image_base64 if image_base64.startswith("data:image/") else f"data:image/jpeg;base64,{image_base64}"
             user_content = []
             if user_message:
@@ -1873,13 +2516,12 @@ def api_assistant_chat():
                 "image_url": {"url": img_url}
             })
             messages.append({"role": "user", "content": user_content})
-            
-            # 使用支援 vision 的 fallback 呼叫
-            sanitized_content = ask_llm_with_fallback_vision(messages, temperature=0.3)
+
+            sanitized_content = ask_llm_with_fallback_vision(messages, temperature=0.35)
             sanitized_content = sanitize_llm_text(sanitized_content)
         else:
             messages.append({"role": "user", "content": user_message})
-            sanitized_content = ask_llm_with_fallback(messages, temperature=0.3)
+            sanitized_content = ask_llm_with_fallback(messages, temperature=0.35)
             sanitized_content = sanitize_llm_text(sanitized_content)
 
         return jsonify({"answer": sanitized_content})
