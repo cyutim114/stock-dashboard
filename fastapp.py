@@ -3840,8 +3840,229 @@ def api_batch_realtime_quotes():
 
 
 
-@app.route('/api/stocks', methods=['GET'])
+# 全域網路討論度熱門台股快取（15 分鐘 TTL，整合四大社群與媒體聲量）
+_HOT_BUZZ_CACHE = {"ts": 0.0, "codes": [], "sources_summary": {}}
+_HOT_BUZZ_TTL = 900  # 15 分鐘
 
+_HOT_BUZZ_FALLBACK_CODES = [
+    '2330', '2317', '2454', '2308', '2382', '2324', '2357', '0050', '0056', '00878',
+    '00919', '3037', '2313', '6213', '2327', '2368', '3008', '2303', '3481', '3017',
+    '3491', '3443', '5274', '2891', '2883', '2881', '2882', '2603', '2408', '3189',
+    '2376', '2379', '2449', '3081', '2498', '00631L', '00981A', '2301', '6446', '3023'
+]
+
+
+def get_hot_discussed_stock_codes(db, limit: int = 50) -> list:
+    """
+    【跨平台即時網路討論度排行】
+    整合四大台股網路聲量來源（含個股與熱門 ETF，每 15 分鐘自動更新）：
+      1. CMoney 股市爆料同學會熱議榜 (cmoney.tw/forum/popular/buzz)
+      2. Yahoo 奇摩股市台灣即時熱搜榜 (query1.finance.yahoo.com Trending TW)
+      3. PTT Stock 股版最新討論與推文爆度 (ptt.cc/bbs/Stock)
+      4. 鉅亨網 Anue 台股新聞個股聲量 (api.cnyes.com)
+    若外部網路異常則自動降級至精選高討論度清單，確保頁面永遠可用。
+    """
+    import time
+    import re
+    import concurrent.futures
+    from collections import Counter
+    from bs4 import BeautifulSoup
+    from models import StockInfo
+
+    now = time.time()
+    if _HOT_BUZZ_CACHE["codes"] and (now - _HOT_BUZZ_CACHE["ts"]) < _HOT_BUZZ_TTL:
+        return _HOT_BUZZ_CACHE["codes"][:limit]
+
+    # 讀取資料庫現有所有台股與 ETF 代號／名稱供精準比對
+    all_rows = db.query(StockInfo.code, StockInfo.name).all()
+    valid_codes = {c for c, _ in all_rows}
+
+    def _http_get(url: str, cookies=None, timeout: int = 5):
+        try:
+            from curl_cffi import requests as cffi_requests
+            return cffi_requests.get(url, impersonate="chrome", cookies=cookies, timeout=timeout)
+        except Exception:
+            import requests
+            return requests.get(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0 Safari/537.36"},
+                cookies=cookies,
+                timeout=timeout
+            )
+
+    def _fetch_cmoney_buzz() -> Counter:
+        scores = Counter()
+        try:
+            r = _http_get("https://www.cmoney.tw/forum/popular/buzz", timeout=5)
+            if r and r.status_code == 200:
+                soup = BeautifulSoup(r.content, "html.parser")
+                seen = []
+                for a in soup.find_all("a", href=True):
+                    href = a.get("href", "")
+                    if "/forum/stock/" in href:
+                        m = re.search(r"/forum/stock/(\d{4,6}[A-Z]?)", href)
+                        if m:
+                            code = m.group(1)
+                            if code in valid_codes and code not in seen:
+                                seen.append(code)
+                for rank, code in enumerate(seen[:45]):
+                    scores[code] += max(40, 140 - rank * 2)
+        except Exception as e:
+            print(f"[hot_buzz] CMoney 熱議榜抓取失敗: {e}")
+        return scores
+
+    def _fetch_yahoo_trending() -> Counter:
+        scores = Counter()
+        try:
+            r = _http_get("https://query1.finance.yahoo.com/v1/finance/trending/TW?count=25", timeout=5)
+            if r and r.status_code == 200:
+                quotes = r.json().get("finance", {}).get("result", [{}])[0].get("quotes", [])
+                rank = 0
+                for q in quotes:
+                    sym = str(q.get("symbol", ""))
+                    if sym.endswith(".TW") or sym.endswith(".TWO"):
+                        code = sym.split(".")[0]
+                        if code in valid_codes:
+                            scores[code] += max(30, 100 - rank * 3)
+                            rank += 1
+        except Exception as e:
+            print(f"[hot_buzz] Yahoo 台灣熱搜抓取失敗: {e}")
+        return scores
+
+    def _fetch_cnyes_news_buzz() -> Counter:
+        scores = Counter()
+        try:
+            for page in (1, 2):
+                r = _http_get(
+                    f"https://api.cnyes.com/media/api/v1/newslist/category/tw_stock?limit=30&page={page}",
+                    timeout=5
+                )
+                if r and r.status_code == 200:
+                    for it in r.json().get("items", {}).get("data", []):
+                        mentioned = set()
+                        for s_code in (it.get("stock") or []):
+                            c = str(s_code).strip()
+                            if c in valid_codes:
+                                mentioned.add(c)
+                        title = it.get("title") or ""
+                        for m in re.findall(r"(\d{4,5}[A-Z]?)-TW", title):
+                            if m in valid_codes:
+                                mentioned.add(m)
+                        for c in mentioned:
+                            scores[c] += 22
+        except Exception as e:
+            print(f"[hot_buzz] 鉅亨網聲量抓取失敗: {e}")
+        return scores
+
+    def _fetch_ptt_stock_buzz() -> Counter:
+        scores = Counter()
+        try:
+            # 排除容易與一般名詞／地名／外企混淆的短名稱
+            generic_bad = {
+                "中華", "聯合", "世界", "第一", "全國", "幸福", "希望", "安全", "大眾",
+                "自由", "信義", "冠軍", "大統", "台灣", "中國", "美國", "世紀", "巨擘",
+                "精英", "創意", "互動", "全景", "大立", "國建", "鳳凰", "力士", "台肥",
+                "國泰", "富邦", "凱基", "統一", "元大", "群益", "永豐", "兆豐", "中信",
+                "華南", "新光", "台新", "全新", "美時", "精確", "巨大", "系統", "材料"
+            }
+            # 預先遮罩容易誤判的複合詞（如海力士、鳳凰城、聯合報）
+            noise_phrases = [
+                "海力士", "鳳凰城", "美國建廠", "中國建廠", "聯合報", "聯合新聞網",
+                "聯合國", "台灣人壽", "中華民國", "世界首富", "全世界", "第一季", "第一名"
+            ]
+            name_list = sorted(
+                [(c, n.replace("-KY", "").replace("*", "").strip()) for c, n in all_rows],
+                key=lambda x: len(x[1]),
+                reverse=True
+            )
+
+            url = "https://www.ptt.cc/bbs/Stock/index.html"
+            for _ in range(8):
+                r = _http_get(url, cookies={"over18": "1"}, timeout=5)
+                if not r or r.status_code != 200:
+                    break
+                soup = BeautifulSoup(r.content, "html.parser")
+                for div in soup.select("div.r-ent"):
+                    a = div.select_one("div.title a")
+                    nrec = div.select_one("div.nrec")
+                    if not a:
+                        continue
+                    title = a.get_text().strip()
+                    if title.startswith("[公告]") or "盤中閒聊" in title or "盤後閒聊" in title:
+                        continue
+
+                    push_txt = nrec.get_text().strip() if nrec else "0"
+                    push_val = 100 if push_txt == "爆" else (int(push_txt) if push_txt.isdigit() else 1)
+
+                    matched = set()
+                    clean_title = title
+                    for np_word in noise_phrases:
+                        clean_title = clean_title.replace(np_word, " ")
+
+                    # 1) 明確代號比對（過濾年份與 MMDD 日期格式如 1203）
+                    for c in re.findall(r"(?<!\d)(00\d{3,4}[A-Z]?|[1-9]\d{3})(?!\d)", clean_title):
+                        if c not in valid_codes:
+                            continue
+                        if c in ("2024", "2025", "2026", "2027", "2028", "1000", "2000", "3000", "4000", "5000"):
+                            continue
+                        # 若為 4 碼日期格式 (0101~1231) 且後面是「上市櫃/排行/盤中/盤後」則跳過
+                        if len(c) == 4 and c.isdigit():
+                            mm, dd = int(c[:2]), int(c[2:])
+                            if 1 <= mm <= 12 and 1 <= dd <= 31 and any(w in title for w in ("上市櫃", "排行", "週轉率", "三大法人", "融資", "盤中", "盤後")):
+                                continue
+                        matched.add(c)
+
+                    # 2) 最長名稱優先比對（避免大立光誤配到大立）
+                    for c, cn in name_list:
+                        if len(cn) < 2 or cn in generic_bad:
+                            continue
+                        if cn in clean_title:
+                            matched.add(c)
+                            clean_title = clean_title.replace(cn, " ")
+
+                    for c in matched:
+                        scores[c] += min(110, 12 + push_val)
+
+                prev_href = None
+                for btn in soup.select("div.btn-group-paging a"):
+                    if "上頁" in btn.get_text():
+                        prev_href = btn.get("href")
+                        break
+                if not prev_href:
+                    break
+                url = "https://www.ptt.cc" + prev_href
+        except Exception as e:
+            print(f"[hot_buzz] PTT 股版抓取失敗: {e}")
+        return scores
+
+    combined = Counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        f_cmoney = executor.submit(_fetch_cmoney_buzz)
+        f_yahoo = executor.submit(_fetch_yahoo_trending)
+        f_cnyes = executor.submit(_fetch_cnyes_news_buzz)
+        f_ptt = executor.submit(_fetch_ptt_stock_buzz)
+        for fut in (f_cmoney, f_yahoo, f_cnyes, f_ptt):
+            try:
+                combined.update(fut.result(timeout=8))
+            except Exception as e:
+                print(f"[hot_buzz] 來源執行逾時或失敗: {e}")
+
+    ordered_codes = [code for code, _ in combined.most_common(limit) if code in valid_codes]
+
+    # 若外部抓取結果不足 15 檔，以精選高討論度清單補齊
+    if len(ordered_codes) < 15:
+        for fc in _HOT_BUZZ_FALLBACK_CODES:
+            if fc in valid_codes and fc not in ordered_codes:
+                ordered_codes.append(fc)
+            if len(ordered_codes) >= limit:
+                break
+
+    _HOT_BUZZ_CACHE["ts"] = now
+    _HOT_BUZZ_CACHE["codes"] = ordered_codes
+    return ordered_codes[:limit]
+
+
+@app.route('/api/stocks', methods=['GET'])
 def api_get_stocks():
     """取得台股清單，支援分頁、分類與搜尋，並結合資料庫最新收盤價，載入極快"""
     try:
@@ -3899,19 +4120,9 @@ def api_get_stocks():
                 if type_filters:
                     query = query.filter(or_(*type_filters))
             elif category == 'hot':
-                # 動態熱門股：抓取最新交易日成交量 (Volume) 前 50 大活躍標的
-                latest_date = db.query(func.max(DailyPrice.date)).scalar()
-                if latest_date:
-                    hot_rows = db.query(DailyPrice.code).filter(
-                        DailyPrice.date == latest_date,
-                        DailyPrice.volume.isnot(None)
-                    ).order_by(DailyPrice.volume.desc()).limit(50).all()
-                    hot_ordered_codes = [r[0] for r in hot_rows]
-                    query = query.filter(StockInfo.code.in_(hot_ordered_codes))
-                else:
-                    fallback_hot = ['2330','2317','2454','2881','2882','2603','2609','2382','3231','2409']
-                    hot_ordered_codes = fallback_hot
-                    query = query.filter(StockInfo.code.in_(fallback_hot))
+                # 動態熱門股：跨平台即時網路討論度排行（股市爆料同學會熱議榜 + PTT 股版 + Yahoo 台灣熱搜 + 鉅亨網新聞聲量，含熱門個股與 ETF）
+                hot_ordered_codes = get_hot_discussed_stock_codes(db, limit=50)
+                query = query.filter(StockInfo.code.in_(hot_ordered_codes))
             elif category in CATEGORY_CODES:
                 query = query.filter(StockInfo.code.in_(CATEGORY_CODES[category]))
             elif category == 'etf_all':
@@ -4002,7 +4213,7 @@ def api_get_stocks():
 
             # 3. 排序處理
             if category == 'hot' and hot_ordered_codes:
-                # 熱門台股預設保持成交量由大到小的順序
+                # 熱門台股預設保持網路討論熱度由高到低的順序
                 order_clauses = [case({c: i for i, c in enumerate(hot_ordered_codes)}, value=StockInfo.code)]
                 query = query.order_by(*order_clauses)
             elif sort_by == 'name':
