@@ -5789,6 +5789,7 @@ def api_get_ticker_info(symbol):
         if current_price == 0 and mcp_bundle.get('close'):
             current_price = float(mcp_bundle['close'])
 
+        yf_hist_empty = False
         if current_price == 0:
             try:
                 hist = ticker.history(period='5d')
@@ -5799,7 +5800,10 @@ def api_get_ticker_info(symbol):
                     day_high = float(last_row['High'])
                     day_low = float(last_row['Low'])
                     prev_close = float(hist.iloc[-2]['Close']) if len(hist) > 1 else float(last_row['Open'])
+                else:
+                    yf_hist_empty = True
             except Exception as hist_err:
+                yf_hist_empty = True
                 print(f"Fallback history fetch failed for {symbol}: {hist_err}")
 
         # 解析除息日期 (yfinance 回傳的可能是 Unix 時間戳記，或是 datetime/字串)
@@ -5873,7 +5877,7 @@ def api_get_ticker_info(symbol):
                     ma50 = float(sum(closes_db[:50]) / min(50, len(closes_db)))
                 if not ma200:
                     ma200 = float(sum(closes_db[:200]) / min(200, len(closes_db)))
-        if (not ma50 or not ma200) and is_tw:
+        if (not ma50 or not ma200) and is_tw and not yf_hist_empty:
             try:
                 hist_df = ticker.history(period='1y')
                 if not hist_df.empty and 'Close' in hist_df.columns:

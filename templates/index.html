@@ -5508,7 +5508,7 @@
                 const isWatched = analysisWatchlistSet.has(code);
                 const codeE = code.replace(/"/g, '&quot;');
 
-                let rowHtml = '<tr class="hover:bg-blue-50/30 transition cursor-pointer" onclick="analysisRowClick(event,\'' + codeE + '\')" onmouseenter="analysisPrefetchTicker(\'' + codeE + '\')" onmouseleave="analysisCancelPrefetch()" data-code="' + codeE + '">';
+                let rowHtml = '<tr class="hover:bg-blue-50/30 transition cursor-pointer" onclick="analysisRowClick(event,\'' + codeE + '\')" data-code="' + codeE + '">';
                 rowHtml += '<td class="px-3 py-3.5 text-center whitespace-nowrap" style="width: 52px;">' +
                     '    <button class="analysis-star-btn p-1.5 transition active:scale-90 mx-auto block border-0 bg-transparent ' + (isWatched ? 'starred text-yellow-400' : 'text-gray-300 hover:text-gray-400') + '" onclick="analysisToggleStar(event,this,\'' + codeE + '\')" data-code="' + codeE + '" title="' + (isWatched ? '已在自選清單' : '加入自選股') + '">' +
                     '        <i class="' + (isWatched ? 'fa-solid' : 'fa-regular') + ' fa-star text-base"></i>' +
@@ -12866,12 +12866,6 @@
                     navigateTo('analysis');
                     analysisShowDetail(stock.code);
                 };
-                card.onmouseenter = () => {
-                    if (typeof analysisPrefetchTicker === 'function') analysisPrefetchTicker(stock.code);
-                };
-                card.onmouseleave = () => {
-                    if (typeof analysisCancelPrefetch === 'function') analysisCancelPrefetch();
-                };
                 card.innerHTML = `
                 <div>
                     <div class="flex justify-between items-center mb-1">
@@ -13043,12 +13037,6 @@
                         card.onclick = () => {
                             navigateTo('analysis');
                             analysisShowDetail(stock.code);
-                        };
-                        card.onmouseenter = () => {
-                            if (typeof analysisPrefetchTicker === 'function') analysisPrefetchTicker(stock.code);
-                        };
-                        card.onmouseleave = () => {
-                            if (typeof analysisCancelPrefetch === 'function') analysisCancelPrefetch();
                         };
                         card.innerHTML = `
                         <div>

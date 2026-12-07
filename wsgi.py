@@ -21,5 +21,5 @@ start_background_loop()
 # 4. Waitress 啟動進入點
 if __name__ == "__main__":
     from waitress import serve
-    print("股Friend (Waitress) 正在啟動，接聽連接埠 5001...")
-    serve(app, host="127.0.0.1", port=5001, threads=4)
+    print("股Friend (Waitress) 正在啟動，接聽連接埠 5001 (16 threads)...")
+    serve(app, host="127.0.0.1", port=5001, threads=16)
