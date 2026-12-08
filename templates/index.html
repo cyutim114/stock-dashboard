@@ -3603,6 +3603,7 @@
         <!-- 頁尾 -->
         <footer class="bg-slate-900 text-slate-500 py-8 text-center text-xs border-t border-slate-800">
             <p>© 2026 股FRIEND - 朝陽科技大學資訊管理系專題小組.</p>
+            <p class="mt-2 text-[11px] text-slate-400">免責聲明：本網站內容僅供參考，不構成任何投資建議及買賣邀約</p>
         </footer>
     </div>
 
@@ -8380,6 +8381,12 @@
         </script>
     </div>
 
+    <!-- 全站底部免責聲明標語（首頁已內嵌於深色頁尾，其餘所有分頁統一顯示） -->
+    <footer id="global-site-disclaimer-footer"
+        style="width: 100%; text-align: center; padding: 12px 16px 20px; font-size: 11px; color: #94a3b8; letter-spacing: 0.02em; line-height: 1.5;">
+        免責聲明：本網站內容僅供參考，不構成任何投資建議及買賣邀約
+    </footer>
+
     <!-- 重設密碼 Modal -->
     <div id="admin-password-modal"
         style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.45); z-index:3000; align-items:center; justify-content:center;">
@@ -9731,6 +9738,12 @@
             }
 
             target.classList.remove('d-none');
+
+            // 首頁深色頁尾已含免責聲明，其餘所有頁面統一顯示底部免責聲明
+            const disclaimerFooter = document.getElementById('global-site-disclaimer-footer');
+            if (disclaimerFooter) {
+                disclaimerFooter.classList.toggle('d-none', viewId === 'home');
+            }
 
             // Handle URL update without reload
             try {
