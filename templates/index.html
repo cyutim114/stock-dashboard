@@ -5554,6 +5554,7 @@
             if (analysisCurrentPage > 1) {
                 analysisCurrentPage--;
                 await analysisFetchStocks();
+                if (typeof window.scrollPageToTop === 'function') window.scrollPageToTop();
             }
         }
 
@@ -5561,6 +5562,7 @@
             if (analysisCurrentPage < analysisTotalPages) {
                 analysisCurrentPage++;
                 await analysisFetchStocks();
+                if (typeof window.scrollPageToTop === 'function') window.scrollPageToTop();
             }
         }
 
@@ -5745,6 +5747,7 @@
 
             document.getElementById('analysis-list-panel').classList.add('hidden');
             document.getElementById('analysis-detail-panel').classList.remove('hidden');
+            if (typeof window.scrollPageToTop === 'function') window.scrollPageToTop();
             // ⚡ 0ms 先用總覽快取資料瞬間渲染標題、價格、產業，消除等待空白感
             document.getElementById('analysis-detail-name').textContent = (knownStockPre && knownStockPre.name) ? knownStockPre.name : code;
             document.getElementById('analysis-detail-code').textContent = '(' + code + ')';
@@ -5912,6 +5915,7 @@
         function analysisGoBack() {
             document.getElementById('analysis-detail-panel').classList.add('hidden');
             document.getElementById('analysis-list-panel').classList.remove('hidden');
+            if (typeof window.scrollPageToTop === 'function') window.scrollPageToTop();
         }
 
         function analysisDetailTab(tab) {
@@ -9677,6 +9681,20 @@
         // Old analysis search-input setup removed (new analysis page handles its own init)
 
 
+        // 統一捲動回頁面最頂部（相容桌機 Chrome、iOS Safari 與 Android 瀏覽器）
+        if ('scrollRestoration' in history) {
+            try { history.scrollRestoration = 'manual'; } catch (e) { }
+        }
+        window.scrollPageToTop = function () {
+            try {
+                window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+            } catch (e) {
+                window.scrollTo(0, 0);
+            }
+            if (document.documentElement) document.documentElement.scrollTop = 0;
+            if (document.body) document.body.scrollTop = 0;
+        };
+
         // SPA Navigation Logic
         function navigateTo(viewId) {
             const isAuthView = ['home', 'login', 'register'].includes(viewId);
@@ -9738,6 +9756,10 @@
             }
 
             target.classList.remove('d-none');
+
+            // 每次切換頁面皆立即回到最頂部（並於下一影格再補一次防止非同步排版偏移）
+            window.scrollPageToTop();
+            requestAnimationFrame(() => window.scrollPageToTop());
 
             // 首頁深色頁尾已含免責聲明，其餘所有頁面統一顯示底部免責聲明
             const disclaimerFooter = document.getElementById('global-site-disclaimer-footer');
@@ -13469,6 +13491,7 @@
                 stocksTabs.forEach(el => el.className = 'sst-stocks-tab-btn ' + activeClass);
                 if (!_sstStocksLoaded) sstLoadStocksTable();
             }
+            if (typeof window.scrollPageToTop === 'function') window.scrollPageToTop();
         };
 
         // ---- Initialize quiz (called when navigating to recommendations) ----
