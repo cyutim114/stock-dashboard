@@ -12788,10 +12788,15 @@
                 padding-bottom: 12px !important;
             }
 
-            /* 底部免責聲明避開手機底部 TabBar，不再被遮擋 */
+            /* 修正登入前頁面（首頁／登入／註冊）仍顯示手機底部 TabBar 的 specificity 衝突 */
+            #sf-mobile-app-tabbar.d-none {
+                display: none !important;
+            }
+
+            /* 底部免責聲明完整抬高於手機底部 TabBar 之上（用 padding-bottom 避免 margin 折疊） */
             body.user-logged-in #global-site-disclaimer-footer {
-                padding-top: 8px !important;
-                padding-bottom: calc(74px + env(safe-area-inset-bottom, 12px)) !important;
+                padding: 14px 16px calc(90px + env(safe-area-inset-bottom, 20px)) !important;
+                margin-bottom: 0 !important;
             }
 
             /* 下拉選單安全高度與寬度 */
