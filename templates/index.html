@@ -8617,6 +8617,15 @@
             </div>
             <span class="sf-tab-label">自選</span>
         </button>
+        <button type="button" class="sf-tabbar-item sf-tabbar-ai-btn" id="sf-tab-ai" onclick="sfToggleMobileAIChat()">
+            <div class="sf-tab-icon-wrap sf-tab-ai-icon">
+                <img src="/static/images/股咕顧.png" alt="小藍AI"
+                    style="width:24px;height:24px;object-fit:contain;"
+                    onerror="this.style.display='none';this.nextElementSibling.style.display='inline-block';">
+                <i class="fa-solid fa-robot" style="display:none;"></i>
+            </div>
+            <span class="sf-tab-label">小藍AI</span>
+        </button>
         <button type="button" class="sf-tabbar-item" id="sf-tab-recommendations"
             onclick="sfNavigate('recommendations')">
             <div class="sf-tab-icon-wrap">
@@ -8717,6 +8726,12 @@
         });
 
         function sfNavigate(viewId) {
+            // 切換分頁時若手機全螢幕 AI 助理開啟中，自動關閉並還原頁面捲動
+            const chatPanel = document.getElementById('ai-chat-panel');
+            if (chatPanel && !chatPanel.classList.contains('d-none') && window.innerWidth <= 767) {
+                chatPanel.classList.add('d-none');
+                document.body.style.overflow = '';
+            }
             // Close dropdown first
             const menu = document.getElementById('sf-dropdown-menu');
             if (menu) menu.classList.remove('show');
@@ -9363,16 +9378,57 @@
             sfUpdateActiveMenuItem(viewId);
         }
 
+        function sfSyncMobileAITabState(isOpen) {
+            const aiTab = document.getElementById('sf-tab-ai');
+            if (!aiTab) return;
+            if (isOpen) {
+                document.querySelectorAll('.sf-tabbar-item').forEach(el => el.classList.remove('active'));
+                aiTab.classList.add('active');
+            } else {
+                aiTab.classList.remove('active');
+                const visibleView = document.querySelector('.spa-view:not(.d-none)');
+                if (visibleView && visibleView.id) {
+                    const vid = visibleView.id.replace('view-', '');
+                    if (typeof sfUpdateActiveMenuItem === 'function') sfUpdateActiveMenuItem(vid);
+                }
+            }
+        }
+
+        function sfToggleMobileAIChat() {
+            if (!currentUser) {
+                if (typeof wbShowToast === 'function') wbShowToast('請先登入帳戶以使用 AI 助理', 'warning');
+                sfNavigate('login');
+                return;
+            }
+            const isAdmin = currentUser && currentUser.is_admin === true;
+            if (!isAdmin && window.userQuizCompleted === false) {
+                if (typeof wbShowToast === 'function') wbShowToast('請先完成風險評估問卷，即可解鎖小藍 AI 助理！', 'warning');
+                sfNavigate('recommendations');
+                return;
+            }
+            toggleAIChat();
+        }
+
         function toggleAIChat() {
             const panel = document.getElementById('ai-chat-panel');
             if (panel) {
+                const isMobile = window.innerWidth <= 767;
                 if (panel.classList.contains('d-none')) {
                     panel.classList.remove('d-none');
-                    const input = document.getElementById('ai-chat-input');
-                    if (input) setTimeout(() => input.focus(), 100);
+                    if (isMobile) {
+                        document.body.style.overflow = 'hidden';
+                        sfSyncMobileAITabState(true);
+                    } else {
+                        const input = document.getElementById('ai-chat-input');
+                        if (input) setTimeout(() => input.focus(), 100);
+                    }
                     scrollAIChatToBottom();
                 } else {
                     panel.classList.add('d-none');
+                    if (isMobile) {
+                        document.body.style.overflow = '';
+                        sfSyncMobileAITabState(false);
+                    }
                 }
             }
         }
@@ -12745,15 +12801,69 @@
                 overflow-y: auto !important;
             }
 
-            /* AI 懸浮球預設位置避開底部導航列（未拖曳時生效，拖曳後保持自由定位） */
-            #sf-ai-floating-btn {
-                width: 52px !important;
-                height: 52px !important;
+            /* 手機版跑馬燈重構為「雙列滿寬版面」：上排排行選單、下排 100% 滿寬順暢捲動（不影響電腦版單列） */
+            .ticker-wrap {
+                padding: 6px 0 7px !important;
             }
 
-            #sf-ai-floating-btn:not([style*="left:"]) {
-                bottom: calc(68px + env(safe-area-inset-bottom, 12px)) !important;
-                right: 12px !important;
+            .ticker-container {
+                flex-direction: column !important;
+                align-items: stretch !important;
+                gap: 5px !important;
+            }
+
+            .ticker-title {
+                margin: 0 10px !important;
+                padding: 3px 10px !important;
+                border-radius: 8px !important;
+                align-self: flex-start !important;
+                font-size: 12px !important;
+                gap: 5px !important;
+            }
+
+            #ticker-selector {
+                font-size: 12px !important;
+                padding-right: 16px !important;
+                line-height: 1.3 !important;
+            }
+
+            .ticker-scroll-area {
+                width: 100% !important;
+                border-top: 1px solid rgba(148, 163, 184, 0.16) !important;
+                padding-top: 5px !important;
+            }
+
+            .ticker-track {
+                padding-left: 14px !important;
+                animation-duration: 180s !important;
+            }
+
+            .ticker-item {
+                padding: 2px 14px !important;
+                font-size: 0.84rem !important;
+                gap: 4px !important;
+            }
+
+            /* 手機版隱藏懸浮小藍球（改由底部導航欄正中央專屬「小藍AI」分頁開啟，不遮擋看盤數字） */
+            #sf-ai-floating-btn {
+                display: none !important;
+            }
+
+            /* 底部導航欄中央「小藍AI」高亮圖示樣式 */
+            .sf-tabbar-ai-btn .sf-tab-ai-icon {
+                width: 30px !important;
+                height: 30px !important;
+                border-radius: 50% !important;
+                background: linear-gradient(135deg, #eff6ff, #dbeafe) !important;
+                border: 1.5px solid #93c5fd !important;
+                box-shadow: 0 2px 8px rgba(37, 99, 235, 0.22) !important;
+                margin-top: -3px !important;
+            }
+
+            .sf-tabbar-ai-btn.active .sf-tab-ai-icon {
+                background: linear-gradient(135deg, #2563eb, #1d4ed8) !important;
+                border-color: #1d4ed8 !important;
+                box-shadow: 0 4px 12px rgba(37, 99, 235, 0.4) !important;
             }
 
             /* Cookie 提示條避開底部導航列且不超出螢幕 */
@@ -12787,28 +12897,26 @@
                 font-size: 0.84rem !important;
             }
 
-            /* ── 2. AI 智慧助理聊天室（覆蓋後段桌機 CSS，轉為滿版底部抽屜） ── */
+            /* ── 2. AI 智慧助理聊天室（手機獨立滿版 App 頁面，底部保留 TabBar 隨時一鍵切回看盤） ── */
             .ai-chat-panel {
                 position: fixed !important;
-                inset: auto 0 0 0 !important;
-                top: auto !important;
+                top: 0 !important;
                 left: 0 !important;
                 right: 0 !important;
-                bottom: 0 !important;
+                bottom: calc(56px + env(safe-area-inset-bottom, 12px)) !important;
+                inset: 0 0 calc(56px + env(safe-area-inset-bottom, 12px)) 0 !important;
                 width: 100vw !important;
                 max-width: 100vw !important;
-                height: 86dvh !important;
-                max-height: 86dvh !important;
-                border-radius: 20px 20px 0 0 !important;
-                border-left: none !important;
-                border-right: none !important;
-                border-bottom: none !important;
-                z-index: 2600 !important;
-                box-shadow: 0 -10px 36px rgba(15, 23, 42, 0.28) !important;
+                height: auto !important;
+                max-height: none !important;
+                border-radius: 0 !important;
+                border: none !important;
+                z-index: 1035 !important;
+                box-shadow: none !important;
             }
 
             .ai-chat-header {
-                padding: 12px 14px !important;
+                padding: calc(10px + env(safe-area-inset-top, 0px)) 14px 10px !important;
             }
 
             .ai-chat-body {
@@ -12817,7 +12925,7 @@
             }
 
             .ai-chat-footer {
-                padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px)) !important;
+                padding: 8px 12px 10px !important;
             }
 
             .ai-message {
@@ -14831,6 +14939,11 @@
                 if (moved) {
                     btn.dataset.wasDragged = '1';
                     setTimeout(function () { delete btn.dataset.wasDragged; }, 300);
+                } else {
+                    // 因為 touchstart 呼叫了 preventDefault() 會阻斷原生 click，純點擊時手動開啟 AI 面板
+                    btn.dataset.wasDragged = '1';
+                    setTimeout(function () { delete btn.dataset.wasDragged; }, 300);
+                    if (typeof openAIChat === 'function') openAIChat();
                 }
             });
 
