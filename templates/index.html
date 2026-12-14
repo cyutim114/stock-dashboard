@@ -8645,6 +8645,28 @@
             </div>
             <span class="sf-tab-label">我的</span>
         </button>
+        <!-- 📱 管理員手機端專屬底部導航（僅 body.user-is-admin 於手機顯示，桌機與一般用戶完全隱藏） -->
+        <button type="button" class="sf-tabbar-item sf-tab-admin-only active" id="sf-tab-admin-users"
+            onclick="sfAdminBottomNav('users')">
+            <div class="sf-tab-icon-wrap">
+                <i class="fa-solid fa-users"></i>
+            </div>
+            <span class="sf-tab-label">用戶管理</span>
+        </button>
+        <button type="button" class="sf-tabbar-item sf-tab-admin-only" id="sf-tab-admin-stocks"
+            onclick="sfAdminBottomNav('stocks')">
+            <div class="sf-tab-icon-wrap">
+                <i class="fa-solid fa-database"></i>
+            </div>
+            <span class="sf-tab-label">台股資料</span>
+        </button>
+        <button type="button" class="sf-tabbar-item sf-tab-admin-only" id="sf-tab-admin-logout"
+            onclick="wbLogout()">
+            <div class="sf-tab-icon-wrap">
+                <i class="fa-solid fa-right-from-bracket"></i>
+            </div>
+            <span class="sf-tab-label">登出</span>
+        </button>
     </nav>
 
     <!-- Global AI Floating Button (new design) -->
@@ -8800,7 +8822,7 @@
                 if (activeTab) activeTab.classList.add('active');
             }
 
-            // 若為管理員登入，將手機端第 5 個 Tab 自動轉為「後台」捷徑
+            // 若為管理員登入，同步手機端管理員專屬底部導航列高亮狀態
             if (currentUser && currentUser.is_admin) {
                 const settingsTab = document.getElementById('sf-tab-settings');
                 if (settingsTab) {
@@ -8810,6 +8832,12 @@
                     const icon = settingsTab.querySelector('.sf-tab-icon-wrap i');
                     if (icon) icon.className = 'fa-solid fa-screwdriver-wrench';
                 }
+                const stocksPanel = document.getElementById('admin-stocks-panel');
+                const isStocksActive = stocksPanel && !stocksPanel.classList.contains('d-none');
+                const mobileUsersTab = document.getElementById('sf-tab-admin-users');
+                const mobileStocksTab = document.getElementById('sf-tab-admin-stocks');
+                if (mobileUsersTab) mobileUsersTab.classList.toggle('active', !isStocksActive);
+                if (mobileStocksTab) mobileStocksTab.classList.toggle('active', isStocksActive);
             }
         }
 
@@ -10152,6 +10180,7 @@
 
             // 標記已登入狀態，以套用登入後的背景色
             document.body.classList.add('user-logged-in');
+            document.body.classList.toggle('user-is-admin', is_admin);
 
             // 背景載入自選股以供上方跑馬燈播報顯示
             if (typeof wbLoad === 'function') {
@@ -10202,6 +10231,7 @@
 
             // 移除已登入狀態 class
             document.body.classList.remove('user-logged-in');
+            document.body.classList.remove('user-is-admin');
         }
 
         // Toast 提示框 JavaScript
@@ -11338,15 +11368,15 @@
                     : `<button class="wb-remove-btn" onclick="adminDeleteUser(${u.id}, '${u.username}')">🗑️ 刪除</button>`;
 
                 html += `<tr>
-                    <td><strong>${u.id}</strong></td>
-                    <td><code>${u.username}</code></td>
-                    <td>${u.email}</td>
-                    <td>${u.name || '--'}</td>
-                    <td>${u.phone || '--'}</td>
-                    <td>${u.occupation || '--'}</td>
-                    <td>${roleBadge}</td>
-                    <td><small class="text-muted">${u.created_at || '--'}</small></td>
-                    <td>
+                    <td data-label="UID"><strong>${u.id}</strong></td>
+                    <td data-label="帳號"><code>${u.username}</code></td>
+                    <td data-label="信箱">${u.email}</td>
+                    <td data-label="真實姓名">${u.name || '--'}</td>
+                    <td data-label="電話">${u.phone || '--'}</td>
+                    <td data-label="職業">${u.occupation || '--'}</td>
+                    <td data-label="角色">${roleBadge}</td>
+                    <td data-label="註冊時間"><small class="text-muted">${u.created_at || '--'}</small></td>
+                    <td class="admin-actions-cell">
                         <div class="d-flex gap-2">
                             <button class="wb-btn-sm" onclick="adminShowPasswordModal(${u.id}, '${u.username}')">🔑 改密碼</button>
                             ${deleteBtnHtml}
@@ -11432,6 +11462,14 @@
         let adminStocksSearchQuery = "";
         let adminStocksDebounceTimer = null;
 
+        function sfAdminBottomNav(panelId) {
+            if (currentView !== 'admin') {
+                sfNavigate('admin');
+            }
+            switchAdminTab(panelId);
+            if (typeof window.scrollPageToTop === 'function') window.scrollPageToTop();
+        }
+
         function switchAdminTab(panelId, event) {
             document.querySelectorAll('#view-admin .tabs .tab').forEach(t => t.classList.remove('active'));
             if (event && event.currentTarget) {
@@ -11440,6 +11478,12 @@
                 const targetBtn = document.getElementById(`admin-tab-${panelId}`);
                 if (targetBtn) targetBtn.classList.add('active');
             }
+
+            // 同步手機版管理員底部導航高亮狀態
+            const mobileUsersTab = document.getElementById('sf-tab-admin-users');
+            const mobileStocksTab = document.getElementById('sf-tab-admin-stocks');
+            if (mobileUsersTab) mobileUsersTab.classList.toggle('active', panelId === 'users');
+            if (mobileStocksTab) mobileStocksTab.classList.toggle('active', panelId === 'stocks');
 
             const usersPanel = document.getElementById('admin-users-panel');
             const stocksPanel = document.getElementById('admin-stocks-panel');
@@ -11523,13 +11567,13 @@
 
                 html += `
                     <tr id="admin-stock-row-${s.code}">
-                        <td class="fw-bold"><code>${escapeHTML(s.code)}</code></td>
-                        <td>${escapeHTML(s.name)}</td>
-                        <td><span class="wb-badge wb-badge-neu">${escapeHTML(s.market)}</span></td>
-                        <td>${escapeHTML(s.industry)}</td>
-                        <td id="admin-stock-date-${s.code}" class="${dateColor}">${escapeHTML(s.last_date)}</td>
-                        <td id="admin-stock-count-${s.code}" class="${countColor}">${s.price_count} 筆</td>
-                        <td>
+                        <td data-label="股票代號" class="fw-bold"><code>${escapeHTML(s.code)}</code></td>
+                        <td data-label="股票名稱">${escapeHTML(s.name)}</td>
+                        <td data-label="交易市場"><span class="wb-badge wb-badge-neu">${escapeHTML(s.market)}</span></td>
+                        <td data-label="所屬產業">${escapeHTML(s.industry)}</td>
+                        <td data-label="最新價格日期" id="admin-stock-date-${s.code}" class="${dateColor}">${escapeHTML(s.last_date)}</td>
+                        <td data-label="價格歷史筆數" id="admin-stock-count-${s.code}" class="${countColor}">${s.price_count} 筆</td>
+                        <td class="admin-actions-cell">
                             <button class="wb-btn-sm" onclick="adminUpdateStockPrice('${s.code}', this)">⚡ 手動同步價格</button>
                         </td>
                     </tr>
@@ -11551,12 +11595,14 @@
         function adminStocksPrevPage() {
             if (adminStocksCurrentPage > 1) {
                 adminLoadStocks(adminStocksCurrentPage - 1);
+                if (typeof window.scrollPageToTop === 'function') window.scrollPageToTop();
             }
         }
 
         function adminStocksNextPage() {
             if (adminStocksCurrentPage < adminStocksTotalPages) {
                 adminLoadStocks(adminStocksCurrentPage + 1);
+                if (typeof window.scrollPageToTop === 'function') window.scrollPageToTop();
             }
         }
 
@@ -13611,23 +13657,323 @@
                 width: 100% !important;
             }
 
+            /* ── 9B. 手機版管理員後台完整優化 (#view-admin + 管理員專屬底部導航) ── */
+            #sf-mobile-app-tabbar .sf-tab-admin-only {
+                display: none !important;
+            }
+
+            body.user-is-admin #sf-mobile-app-tabbar #sf-tab-analysis,
+            body.user-is-admin #sf-mobile-app-tabbar #sf-tab-watchbot,
+            body.user-is-admin #sf-mobile-app-tabbar #sf-tab-ai,
+            body.user-is-admin #sf-mobile-app-tabbar #sf-tab-recommendations,
+            body.user-is-admin #sf-mobile-app-tabbar #sf-tab-news,
+            body.user-is-admin #sf-mobile-app-tabbar #sf-tab-settings {
+                display: none !important;
+            }
+
+            body.user-is-admin #sf-mobile-app-tabbar .sf-tab-admin-only {
+                display: flex !important;
+            }
+
             #view-admin .container {
                 padding: 10px !important;
             }
 
             #view-admin .glass-card {
-                padding: 14px !important;
+                padding: 14px 12px !important;
+                border-radius: 16px !important;
             }
 
+            #view-admin .wb-header {
+                margin-bottom: 12px !important;
+            }
+
+            #view-admin .wb-header h2 {
+                font-size: 1.2rem !important;
+                line-height: 1.3 !important;
+            }
+
+            #view-admin .wb-header .wb-meta {
+                font-size: 12px !important;
+                line-height: 1.45 !important;
+            }
+
+            /* 後台主頁籤：等寬雙欄膠囊，點選好按不換行 */
             #view-admin .tabs {
-                display: flex !important;
+                display: grid !important;
+                grid-template-columns: 1fr 1fr !important;
+                gap: 8px !important;
+                margin-bottom: 14px !important;
+                padding: 4px !important;
+                background: #f1f5f9 !important;
+                border-radius: 12px !important;
+                border: none !important;
+            }
+
+            #view-admin .tabs .tab {
+                width: 100% !important;
+                margin: 0 !important;
+                padding: 9px 6px !important;
+                font-size: 13px !important;
+                font-weight: 800 !important;
+                text-align: center !important;
+                justify-content: center !important;
+                border-radius: 9px !important;
+                border: none !important;
+                white-space: nowrap !important;
+            }
+
+            #view-admin .tabs .tab.active {
+                background: #ffffff !important;
+                color: #2563eb !important;
+                box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08) !important;
+            }
+
+            /* 3 格 KPI 統計卡片：手機改成緊湊橫向 3 欄，一列看完不佔一整頁 */
+            #admin-users-panel > .row,
+            #admin-stocks-panel > .row {
+                display: grid !important;
+                grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+                gap: 8px !important;
+                margin: 0 0 14px 0 !important;
+            }
+
+            #admin-users-panel > .row > .col-md-4,
+            #admin-stocks-panel > .row > .col-md-4 {
+                width: 100% !important;
+                max-width: 100% !important;
+                padding: 0 !important;
+                margin: 0 !important;
+            }
+
+            #admin-users-panel > .row .card,
+            #admin-stocks-panel > .row .card {
+                padding: 10px 6px !important;
+                border-radius: 12px !important;
+                height: 100% !important;
+            }
+
+            #admin-users-panel > .row .card h6,
+            #admin-stocks-panel > .row .card h6 {
+                font-size: 11px !important;
+                line-height: 1.25 !important;
+                margin-bottom: 4px !important;
+            }
+
+            #admin-users-panel > .row .card h3,
+            #admin-stocks-panel > .row .card h3 {
+                font-size: 1.35rem !important;
+                line-height: 1.15 !important;
+            }
+
+            /* 用戶清單標頭與重新整理按鈕 */
+            #admin-users-panel > .d-flex.justify-content-between {
                 flex-wrap: wrap !important;
+                gap: 8px !important;
+                margin-bottom: 12px !important;
+            }
+
+            #admin-users-panel > .d-flex.justify-content-between h5,
+            #admin-stocks-panel h5 {
+                font-size: 0.98rem !important;
+            }
+
+            #admin-users-panel > .d-flex.justify-content-between .wb-scan-btn {
+                padding: 7px 12px !important;
+                font-size: 12px !important;
+                border-radius: 10px !important;
+            }
+
+            /* 資料庫維護快捷操作卡片：4 顆按鈕改為緊湊 2x2 網格 */
+            #admin-stocks-panel > .card {
+                padding: 14px 12px !important;
+                margin-bottom: 14px !important;
+                border-radius: 14px !important;
+                background: #f8fafc !important;
+            }
+
+            #admin-stocks-panel > .card p {
+                font-size: 11.5px !important;
+                line-height: 1.55 !important;
+                margin-bottom: 10px !important;
+            }
+
+            #admin-stocks-panel > .card > .d-flex.flex-wrap {
+                display: grid !important;
+                grid-template-columns: 1fr 1fr !important;
                 gap: 8px !important;
             }
 
+            #admin-stocks-panel > .card > .d-flex.flex-wrap > button {
+                width: 100% !important;
+                margin: 0 !important;
+                padding: 10px 8px !important;
+                font-size: 12px !important;
+                line-height: 1.35 !important;
+                white-space: normal !important;
+                text-align: center !important;
+                border-radius: 10px !important;
+                min-height: 46px !important;
+                display: flex !important;
+                align-items: center !important;
+                justify-content: center !important;
+            }
+
+            /* 台股搜尋列滿版且避免 iOS 聚焦自動放大 */
             #view-admin .search-bar {
                 max-width: 100% !important;
                 width: 100% !important;
+            }
+
+            #admin-stock-search-input {
+                font-size: 15px !important;
+                padding: 10px 12px !important;
+                border-radius: 10px !important;
+            }
+
+            /* ★ 核心優化：把 9 欄用戶表 & 7 欄台股表在手機轉成「無需左右滑動的垂直卡片清單」 ★ */
+            #view-admin .table-responsive {
+                overflow: visible !important;
+                border: none !important;
+                margin: 0 !important;
+            }
+
+            #view-admin .wb-table,
+            #view-admin .wb-table tbody,
+            #view-admin .wb-table tr {
+                display: block !important;
+                width: 100% !important;
+                min-width: 0 !important;
+            }
+
+            #view-admin .wb-table thead {
+                display: none !important;
+            }
+
+            #view-admin .wb-table tbody tr {
+                background: #ffffff !important;
+                border: 1px solid #e2e8f0 !important;
+                border-radius: 14px !important;
+                padding: 10px 14px 12px !important;
+                margin-bottom: 10px !important;
+                box-shadow: 0 2px 8px rgba(15, 23, 42, 0.05) !important;
+            }
+
+            #view-admin .wb-table tr:hover td {
+                background: transparent !important;
+            }
+
+            #view-admin .wb-table tbody td {
+                display: block !important;
+                width: 100% !important;
+                border: none !important;
+                padding: 4px 0 !important;
+                white-space: normal !important;
+            }
+
+            #view-admin .wb-table tbody td[data-label] {
+                display: flex !important;
+                justify-content: space-between !important;
+                align-items: center !important;
+                gap: 12px !important;
+                padding: 6px 0 !important;
+                border-bottom: 1px dashed #f1f5f9 !important;
+                font-size: 13px !important;
+                line-height: 1.4 !important;
+                text-align: right !important;
+                word-break: break-word !important;
+                overflow-wrap: anywhere !important;
+            }
+
+            #view-admin .wb-table tbody td[data-label]::before {
+                content: attr(data-label);
+                flex: 0 0 auto;
+                font-size: 11.5px;
+                font-weight: 800;
+                color: #64748b;
+                text-align: left;
+            }
+
+            /* 卡片第一列（UID / 股票代號）強化視覺識別 */
+            #view-admin .wb-table tbody td[data-label="UID"],
+            #view-admin .wb-table tbody td[data-label="股票代號"] {
+                padding-top: 2px !important;
+                padding-bottom: 8px !important;
+                border-bottom: 1px solid #e2e8f0 !important;
+                font-size: 14px !important;
+            }
+
+            /* 卡片底部操作列：大顆好按不誤觸 */
+            #view-admin .wb-table tbody td.admin-actions-cell {
+                padding: 10px 0 0 !important;
+                margin-top: 2px !important;
+                border-bottom: none !important;
+            }
+
+            #view-admin .wb-table tbody td.admin-actions-cell > .d-flex {
+                display: grid !important;
+                grid-template-columns: 1fr 1fr !important;
+                gap: 8px !important;
+                width: 100% !important;
+            }
+
+            #view-admin .wb-table tbody td.admin-actions-cell button {
+                width: 100% !important;
+                padding: 9px 10px !important;
+                font-size: 13px !important;
+                font-weight: 700 !important;
+                border-radius: 10px !important;
+                text-align: center !important;
+                justify-content: center !important;
+                min-height: 40px !important;
+            }
+
+            /* 台股清單底部分頁列：置中顯示頁碼＋50/50 翻頁按鈕 */
+            #admin-stocks-panel > .d-flex.justify-content-between.mt-3 {
+                flex-direction: column !important;
+                align-items: stretch !important;
+                gap: 10px !important;
+                text-align: center !important;
+            }
+
+            #admin-stocks-panel > .d-flex.justify-content-between.mt-3 > .d-flex.gap-2 {
+                display: grid !important;
+                grid-template-columns: 1fr 1fr !important;
+                gap: 8px !important;
+                width: 100% !important;
+            }
+
+            #admin-stocks-panel > .d-flex.justify-content-between.mt-3 button {
+                width: 100% !important;
+                padding: 10px 12px !important;
+                font-size: 13px !important;
+                border-radius: 10px !important;
+            }
+
+            /* 重設密碼 Modal 手機版自適應 */
+            #admin-password-modal .wb-modal-inner {
+                width: calc(100vw - 28px) !important;
+                max-width: 400px !important;
+                padding: 20px 18px !important;
+                border-radius: 18px !important;
+            }
+
+            #admin-new-pwd-input {
+                font-size: 15px !important;
+                padding: 10px 12px !important;
+            }
+
+            #admin-password-modal .d-flex.justify-content-end {
+                display: grid !important;
+                grid-template-columns: 1fr 1fr !important;
+                gap: 8px !important;
+            }
+
+            #admin-password-modal .d-flex.justify-content-end button {
+                width: 100% !important;
+                padding: 10px 12px !important;
+                font-size: 13.5px !important;
+                border-radius: 10px !important;
             }
 
             #view-onboarding .onboarding-container {
